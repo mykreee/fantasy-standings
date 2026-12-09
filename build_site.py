@@ -349,14 +349,14 @@ def player_section(sid, title, sub, rows):
     ranked = [dict(r) for r in rows]
     rank_rows(ranked)
     return (
-        f'<section id="{sid}" hidden><h2>{title}</h2><div class="sub">{sub}</div>'
+        f'<div class="pane" id="{sid}" data-top="pstats" hidden><h2>{title}</h2><div class="sub">{sub}</div>'
         f'<h3>Top 5 in each category</h3><div class="pgrid">{top5_cards(rows)}</div>'
         f'<h3>Top 5 players overall</h3>'
         f'<div class="sub">All {len(rows)} players who played are ranked 1-{len(rows)} in each '
         f'category (same as the teams); ranks add up to points, lowest wins. '
         f'FG%/FT% need a minimum number of attempts ({PER_GAME_MIN[0]} FGA and {PER_GAME_MIN[1]} FTA for each game played): players below it are marked * and ranked under everyone who '
         f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage. Click a player\'s name for full stats and this week\'s games.</div>'
-        f'{grid_table(ranked[:5], name_head="Player", n_total=len(rows))}</section>')
+        f'{grid_table(ranked[:5], name_head="Player", n_total=len(rows))}</div>')
 
 
 def week_log(league, current, sp, days):
@@ -851,6 +851,78 @@ def schedule_section(league, current, sp):
         f'(a back-to-back that starts the day before the week is not counted).</div>{b2b_tbl}</section>')
 
 
+def overview_block(label, rows):
+    """Compact card: top 5 players overall + the #1 player in each category."""
+    if not rows:
+        return ""
+    ranked = [dict(r) for r in rows]
+    rank_rows(ranked)
+    top = "".join(f'<li><span>{name_html(r)}</span><b>{num(r["pts"])}</b></li>' for r in ranked[:5])
+    cats = ""
+    for c, _ in CATS:
+        pool = [r for r in rows if r["rank_vals"][c] is not None and c not in r.get("unq", ())]
+        if not pool:
+            continue
+        best = max(pool, key=lambda r: r["rank_vals"][c])
+        cats += (f'<tr><td class="l">{c}</td><td class="l">{name_html(best)}</td>'
+                 f'<td>{fmt(c, best["vals"][c])}</td></tr>')
+    return (f'<div class="pcard"><div class="ph">{label}</div>'
+            f'<div class="sub">Top 5 players overall (points, lowest wins)</div><ol>{top}</ol>'
+            f'<div class="sub">Best in each category</div><table><tbody>{cats}</tbody></table></div>')
+
+
+ALL_SPLITS = (("Season avg", "total", "avg"), ("Season total", "total", "total"),
+              ("Last 7 (avg)", "last_7", "avg"), ("Last 15 (avg)", "last_15", "avg"),
+              ("Last 30 (avg)", "last_30", "avg"))
+
+
+def _cell(d, key, avg):
+    v = get_stat(d, ["3PM", "3PTM"] if key == "3PM" else [key])
+    return _cv(d, key, avg), (v if v is not None else -1)
+
+
+def all_players_section(league):
+    """One tab with every rostered player's stats; a dropdown switches the stat split."""
+    heads = ["MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FG", "FG%", "FT", "FT%", "TO"]
+    head = ('<th class="l">Player</th><th class="l">NBA</th><th class="l">Fantasy team</th><th>GP</th>'
+            + "".join(f"<th>{h}</th>" for h in heads))
+    tables, opts = "", ""
+    for i, (label, key, kind) in enumerate(ALL_SPLITS):
+        avg = kind == "avg"
+        rows = []
+        for t in league.teams:
+            for pl in t.roster:
+                sp_ = (getattr(pl, "stats", None) or {}).get(f"{YEAR}_{key}") or {}
+                d = sp_.get(kind)
+                if not d:
+                    continue
+                gp = get_stat(sp_.get("total") or {}, ["GP"])
+                cells = [(str(int(gp)) if gp else "–", gp or 0)]
+                cells += [_cell(d, c, avg) for c in ("MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM")]
+                cells += [(_pair(d, "FGM", "FGA", avg), get_stat(d, ["FGM"]) or 0), _cell(d, "FG%", avg),
+                          (_pair(d, "FTM", "FTA", avg), get_stat(d, ["FTM"]) or 0), _cell(d, "FT%", avg),
+                          _cell(d, "TO", avg)]
+                rows.append((get_stat(d, ["PTS"]) or 0, pl, t, cells))
+        rows.sort(key=lambda r: -r[0])
+        body = ""
+        for _, pl, t, cells in rows:
+            nm = html.escape(pl.name)
+            if pl.playerId in PD:
+                nm = f'<span class="pn" data-pid="{pl.playerId}">{nm}</span>'
+            body += (f'<tr><td class="l">{nm}</td><td class="l">{pl.proTeam}</td>'
+                     f'<td class="l">{html.escape(t.team_name)}</td>'
+                     + "".join(f'<td data-v="{v}">{txt}</td>' for txt, v in cells) + "</tr>")
+        tables += (f'<div class="wrap apt" data-i="{i}"{"" if i == 0 else " hidden"}>'
+                   f'<table class="sortable"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+        opts += f'<option value="{i}">{label}</option>'
+    return (f'<section id="allp" hidden><h2>All players</h2>'
+            f'<div class="sub">Every player on a roster in this league. Click a column to sort, '
+            f'click a name for full stats and this week\'s games.</div>'
+            f'<select id="apsel">{opts}</select> '
+            f'<input id="apq" placeholder="Search player, NBA team or fantasy team..." '
+            f'style="width:100%;max-width:340px;padding:6px;margin:0 0 8px 6px">{tables}</section>')
+
+
 def main():
     league = League(league_id=LEAGUE_ID, year=YEAR, espn_s2=ESPN_S2, swid=SWID)
     current = int(getattr(league, "currentMatchupPeriod", None)
@@ -865,6 +937,7 @@ def main():
 
     cum = {}        # team -> [weekly points, weeks counted, cat W, L, T]
     sections = ""
+    wk_nav = ""
     buttons = '<button data-t="overall" class="on">Overall</button>'
     for p, rows in sorted(weeks.items()):
         # past weeks are always final; the current week is final only when every matchup has a winner
@@ -887,9 +960,9 @@ def main():
         board = (f'<div class="wrap narrow"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
                  f'<th>Points</th><th>Matchup cats</th></tr></thead><tbody>{body}</tbody></table></div>')
         tag = " (live, provisional)" if live else ""
-        buttons += f'<button data-t="week{p}">Wk {p}</button>'
+        wk_nav += f'<button data-t="week{p}">Wk {p}</button>'
         sections += (
-            f'<section id="week{p}" hidden><h2>Week {p}{tag}</h2>'
+            f'<div class="pane" id="week{p}" data-top="weeks" hidden><h2>Week {p}{tag}</h2>'
             f'<div class="sub">Each team is ranked 1-{len(rows)} in every category (1 = best). '
             f'Your rank is your points, so lowest total wins. Ties share the same rank (two teams tied for 4th both get 4). '
             f'Small number = rank in that category.</div>'
@@ -897,7 +970,13 @@ def main():
             f'<h3>Week {p} rankings</h3>{board}'
             f'<h3>Rank by category</h3>'
             f'<div class="sub">Each team\'s rank in every category. "Needs work" lists the weakest category (its rank in brackets).</div>'
-            f'{rank_table(rows)}</section>')
+            f'{rank_table(rows)}</div>')
+    if weeks:  # newest week is the one shown first
+        newest = max(weeks)
+        sections = sections.replace(f'id="week{newest}" data-top', f'id="week{newest}" data-default="1" data-top', 1)
+    weeks_section = (f'<section id="weeks" hidden><div class="snav" data-top="weeks">{wk_nav}</div>{sections}</section>'
+                     if wk_nav else "")
+    weeks_button = '<button data-t="weeks">Weeks</button>' if wk_nav else ""
 
     # ---- player leaders: today, yesterday, this week, season ----
     sp = int(getattr(league, "scoringPeriodId", 0) or 0)
@@ -943,8 +1022,27 @@ def main():
     for sid, label, title, sub, rows in ptabs:
         sec = player_section(sid, title, sub, rows)
         if sec:
-            player_buttons += f'<button data-t="{sid}">{label}</button>'
+            player_buttons += f'<button data-t="{sid}">{label.replace("Players: ", "")}</button>'
             player_sections += sec
+    by_id = {t[0]: t[4] for t in ptabs}
+    blocks = "".join(overview_block(lbl, by_id.get(sid) or [])
+                     for sid, lbl in (("ptoday", "Today (so far)"), ("pweek", "This week"), ("pseason", "Season")))
+    pstats_section, pstats_button = "", ""
+    if player_sections:
+        pstats_section = (
+            f'<section id="pstats" hidden><div class="snav" data-top="pstats">'
+            f'<button data-t="povr">Overview</button>{player_buttons}</div>'
+            f'<div class="pane" id="povr" data-top="pstats" hidden><h2>Player stats at a glance</h2>'
+            f'<div class="sub">Top of today, this week and the season. Open a tab above for the full top 5 in every category.</div>'
+            f'<div class="pgrid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">{blocks}</div></div>'
+            f'{player_sections}</section>')
+        pstats_button = '<button data-t="pstats">Player stats</button>'
+    allp_section, allp_button = "", ""
+    try:
+        allp_section = all_players_section(league)
+        allp_button = '<button data-t="allp">All players</button>'
+    except Exception as e:
+        print(f"All players: could not build ({e})")
     sched_section, sched_button = "", ""
     try:
         sched_section = schedule_section(league, current, sp)
@@ -957,8 +1055,9 @@ def main():
         inj_button = '<button data-t="injuries">Injuries</button>'
     except Exception as e:
         print(f"Injuries: could not build ({e})")
-    buttons = buttons.replace("Overall</button>", "Overall</button>" + sched_button + inj_button + player_buttons, 1)
-    sections = sched_section + inj_section + player_sections + sections
+    buttons = buttons.replace("Overall</button>", "Overall</button>" + sched_button + inj_button
+                              + pstats_button + allp_button + weeks_button, 1)
+    sections = sched_section + inj_section + pstats_section + allp_section + weeks_section
 
     # ---- overall: cumulative weekly points + season totals ----
     teams = []
@@ -1017,6 +1116,10 @@ h1{{margin:0 0 4px}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(
 .nav{{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}}
 .nav button{{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:6px 10px;cursor:pointer}}
 .nav button.on{{background:var(--on);color:var(--onfg)}}
+.snav{{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 14px}}
+.snav button{{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:14px;padding:4px 12px;cursor:pointer}}
+.snav button.on{{background:var(--on);color:var(--onfg)}}
+td.l,th.l{{text-align:left}} .pcard table td{{padding:3px 6px;font-size:13px}}
 .leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:8px}}
 .card{{background:var(--card);border-radius:8px;padding:8px;display:flex;flex-direction:column}}
 .card span{{color:var(--mut);font-size:12px}} .card small{{color:var(--mut)}}
@@ -1059,12 +1162,27 @@ sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 <div id="pm" hidden><div class="pmbox"><button class="pmx" aria-label="Close">&times;</button><div id="pmb"></div></div></div>
 <script>
 const PD={pd_json};
+const secs=[...document.querySelectorAll('section')],last={{}};
 const show=id=>{{
- document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==id);
- document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));
- history.replaceState(null,'','#'+id);
+ const el=document.getElementById(id); if(!el) return;
+ let top=id,pane=null;
+ if(el.classList.contains('pane')){{top=el.dataset.top;pane=id;last[top]=id;}}
+ else if(last[id]) pane=last[id];
+ else {{const f=document.querySelector('.pane[data-top="'+id+'"][data-default]')||document.querySelector('.pane[data-top="'+id+'"]'); if(f) pane=f.id;}}
+ secs.forEach(s=>s.hidden=s.id!==top);
+ document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===top));
+ if(pane){{
+  document.querySelectorAll('.pane[data-top="'+top+'"]').forEach(p=>p.hidden=p.id!==pane);
+  document.querySelectorAll('.snav[data-top="'+top+'"] button').forEach(b=>b.classList.toggle('on',b.dataset.t===pane));
+ }}
+ history.replaceState(null,'','#'+(pane||top));
 }};
-document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>show(b.dataset.t)));
+document.querySelectorAll('.nav button,.snav button').forEach(b=>b.addEventListener('click',()=>show(b.dataset.t)));
+const aps=document.getElementById('apsel');
+if(aps)aps.addEventListener('change',()=>document.querySelectorAll('.apt').forEach(t=>t.hidden=t.dataset.i!==aps.value));
+const apq=document.getElementById('apq');
+if(apq)apq.addEventListener('input',()=>{{const v=apq.value.toLowerCase();
+ document.querySelectorAll('.apt tbody tr').forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(v));}});
 const h=location.hash.slice(1); if(h&&document.getElementById(h)) show(h);
 const pm=document.getElementById('pm'),pmb=document.getElementById('pmb');
 document.addEventListener('click',e=>{{
