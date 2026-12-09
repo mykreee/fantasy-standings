@@ -255,23 +255,29 @@ def pro_name(tid):
 def week_days(league, current, sp):
     """All scoring days (played and upcoming) of matchup week `current`.
     league.matchup_ids only lists days that already have scores, so prefer ESPN's full
-    matchup-period settings and fall back to padding out the played days to a full week."""
+    matchup-period settings (if they look like scoring days that include today) and
+    otherwise pad the played days out to a full week."""
     mp = getattr(getattr(league, "settings", None), "matchup_periods", None) or {}
     full = mp.get(str(current)) or mp.get(current)
     try:
         full = sorted(int(x) for x in full) if full else []
     except (TypeError, ValueError):
         full = []
-    if full:
+    all_ids = getattr(league, "matchup_ids", None) or {}
+    played = sorted(int(x) for x in (all_ids.get(current) or []))
+    if len(full) > 1 and sp in full and all(d in full for d in played):
+        print(f"Schedule days (from ESPN settings): {full}")
         return full
-    played = (getattr(league, "matchup_ids", None) or {}).get(current)
-    played = sorted(int(x) for x in played) if played else []
     if played:
-        # assume a 7-day week, or the length of an earlier full week if there is one
-        lens = [len(v) for k, v in (getattr(league, "matchup_ids", None) or {}).items() if k < current and v]
-        n = max(lens) if lens else 7
-        return list(range(played[0], played[0] + max(n, len(played))))
-    return list(range(sp, sp + 7))
+        # assume the length of an earlier full week, or 7 days
+        lens = [len(v) for k, v in all_ids.items() if k < current and v]
+        n = max(max(lens) if lens else 7, len(played))
+        days = list(range(played[0], played[0] + n))
+        print(f"Schedule days (played {played}, padded to {n}): {days}  [settings said {full}]")
+        return days
+    days = list(range(sp, sp + 7))
+    print(f"Schedule days (fallback from today): {days}  [settings said {full}]")
+    return days
 
 
 def schedule_section(league, current, sp):
