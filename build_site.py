@@ -46,7 +46,7 @@ def fmt(cat, v):
     if v is None:
         return "–"
     if cat in PCT:
-        return f"{v * 100:.4f}%" if v <= 1.0 else f"{v:.4f}%"
+        return f"{v * 100:.2f}%" if v <= 1.0 else f"{v:.2f}%"
     return f"{v:,.0f}"
 
 
@@ -68,7 +68,8 @@ def rank_rows(rows):
     """Adds r['ranks'] (per cat, 1 = best, ties share the better rank) and r['pts'];
     sorts rows by points ascending (lowest = best)."""
     for c, _ in CATS:
-        vals = [r["vals"][c] if r["vals"][c] is not None else float("-inf") for r in rows]
+        vals = [(r.get("rank_vals") or r["vals"])[c]
+                if (r.get("rank_vals") or r["vals"])[c] is not None else float("-inf") for r in rows]
         for r, v in zip(rows, vals):
             r.setdefault("ranks", {})[c] = 1 + sum(1 for x in vals if x > v)
     for r in rows:
@@ -105,7 +106,7 @@ def get_week(league, p):
     return rows
 
 
-def grid_table(rows, extra_head="", extra_cells=lambda r: ""):
+def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team"):
     """Category-rank grid. rows must already be ranked/sorted."""
     n = len(rows)
     head = "".join(f"<th>{c}</th>" for c, _ in CATS)
@@ -119,7 +120,7 @@ def grid_table(rows, extra_head="", extra_cells=lambda r: ""):
         body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
                  f'<td class="name">{html.escape(r["name"])}</td>{extra_cells(r)}{cells}'
                  f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td></tr>')
-    return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
+    return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>{name_head}</th>'
             f'{extra_head}{head}<th>Pts</th></tr></thead><tbody>{body}</tbody></table></div>')
 
 
@@ -140,6 +141,102 @@ def rank_table(rows):
                  f'<td class="name">{weak} ({num(worst)})</td></tr>')
     return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>Team</th>{head}'
             f'<th>Pts</th><th>Needs work</th></tr></thead><tbody>{body}</tbody></table></div>')
+
+
+def leader_cards(rows):
+    """Cards showing the top team (all teams if tied) in each category."""
+    out = ""
+    for c, _ in CATS:
+        top = [r for r in rows if r["ranks"][c] == 1]
+        v = top[0]["vals"][c]
+        if v is None or v == 0:
+            names, val = "–", ""
+        else:
+            names, val = ", ".join(html.escape(r["name"]) for r in top), fmt(c, v)
+        out += f'<div class="card"><span>{c}</span><b>{names}</b><small>{val}</small></div>'
+    return out
+
+
+# Minimum attempts (FGA, FTA) for a player to be ranked in FG% / FT%; adjust to taste.
+MIN_ATT = {"day": (5, 2), "week": (20, 8), "season": (100, 40)}
+_debug_printed = False
+
+
+def make_player(name, team, d, scope):
+    """Turns one player's stat dict into a row, or None if they didn't play."""
+    global _debug_printed
+    if d and not _debug_printed:
+        print("Player stat keys (first player):", sorted(d.keys()))
+        _debug_printed = True
+    vals = {c: get_stat(d, k) for c, k in CATS}
+    fgm, fga = get_stat(d, ["FGM"]), get_stat(d, ["FGA"])
+    ftm, fta = get_stat(d, ["FTM"]), get_stat(d, ["FTA"])
+    if vals["FG%"] is None and fga and fgm is not None:
+        vals["FG%"] = fgm / fga
+    if vals["FT%"] is None and fta and ftm is not None:
+        vals["FT%"] = ftm / fta
+    counting = [vals[c] or 0 for c, _ in CATS if c not in PCT]
+    if not (any(counting) or (fga or 0) > 0 or (fta or 0) > 0):
+        return None  # did not play
+    min_fga, min_fta = MIN_ATT[scope]
+    rv = dict(vals)
+    if fga is not None and fga < min_fga:
+        rv["FG%"] = None
+    if fta is not None and fta < min_fta:
+        rv["FT%"] = None
+    return {"name": f"{name} ({team})", "vals": vals, "rank_vals": rv}
+
+
+def players_from_boxes(boxes, scope):
+    rows = []
+    for b in boxes:
+        for team, lineup in ((b.home_team, getattr(b, "home_lineup", [])),
+                             (b.away_team, getattr(b, "away_lineup", []))):
+            if not hasattr(team, "team_abbrev"):
+                continue
+            for pl in lineup:
+                r = make_player(pl.name, team.team_abbrev, pl.points_breakdown or {}, scope)
+                if r:
+                    rows.append(r)
+    return rows
+
+
+def players_from_rosters(league):
+    rows = []
+    for t in league.teams:
+        for pl in t.roster:
+            d = (pl.stats.get(f"{YEAR}_total") or {}).get("total") or {}
+            r = make_player(pl.name, t.team_abbrev, d, "season")
+            if r:
+                rows.append(r)
+    return rows
+
+
+def top5_cards(rows):
+    out = ""
+    for c, _ in CATS:
+        pool = [r for r in rows if r["rank_vals"][c] is not None]
+        pool.sort(key=lambda r: -r["rank_vals"][c])
+        items = "".join(
+            f'<li><span>{html.escape(r["name"])}</span><b>{fmt(c, r["vals"][c])}</b></li>'
+            for r in pool[:5])
+        out += f'<div class="pcard"><div class="ph">{c}</div><ol>{items}</ol></div>'
+    return out
+
+
+def player_section(sid, title, sub, rows):
+    if not rows:
+        return ""
+    ranked = [dict(r) for r in rows]
+    rank_rows(ranked)
+    return (
+        f'<section id="{sid}" hidden><h2>{title}</h2><div class="sub">{sub}</div>'
+        f'<h3>Top 5 in each category</h3><div class="pgrid">{top5_cards(rows)}</div>'
+        f'<h3>Top 5 players overall</h3>'
+        f'<div class="sub">All {len(rows)} players who played are ranked 1-{len(rows)} in each '
+        f'category (same as the teams); ranks add up to points, lowest wins. '
+        f'FG%/FT% need a minimum number of attempts.</div>'
+        f'{grid_table(ranked[:5], name_head="Player")}</section>')
 
 
 def main():
@@ -186,6 +283,42 @@ def main():
             f'<div class="sub">Each team\'s rank in every category. "Needs work" lists the weakest category (its rank in brackets).</div>'
             f'{rank_table(rows)}</section>')
 
+    # ---- player leaders: today, yesterday, this week, season ----
+    sp = int(getattr(league, "scoringPeriodId", 0) or 0)
+    ptabs = []  # (sid, button label, title, subtitle, rows)
+    for sid, label, d in (("ptoday", "Players: Today", sp), ("pyesterday", "Yesterday", sp - 1)):
+        if d < 1:
+            continue
+        try:
+            rows = players_from_boxes(league.box_scores(scoring_period=d, matchup_total=False), "day")
+        except Exception as e:
+            print(f"{label}: could not load ({e})")
+            continue
+        suffix = " (so far)" if sid == "ptoday" else ""
+        ptabs.append((sid, label, f"Player leaders: {label.replace('Players: ', '')}{suffix}",
+                      "Stats from this one day only.", rows))
+    try:
+        rows = players_from_boxes(league.box_scores(matchup_period=current), "week")
+        ptabs.append(("pweek", "Week", f"Player leaders: Week {current} (so far)",
+                      "Stats for this matchup week.", rows))
+    except Exception as e:
+        print(f"Players week: could not load ({e})")
+    try:
+        ptabs.append(("pseason", "Season", "Player leaders: Season",
+                      "Full-season totals for players on a roster in this league.",
+                      players_from_rosters(league)))
+    except Exception as e:
+        print(f"Players season: could not load ({e})")
+
+    player_buttons, player_sections = "", ""
+    for sid, label, title, sub, rows in ptabs:
+        sec = player_section(sid, title, sub, rows)
+        if sec:
+            player_buttons += f'<button data-t="{sid}">{label}</button>'
+            player_sections += sec
+    buttons = buttons.replace("Overall</button>", "Overall</button>" + player_buttons, 1)
+    sections = player_sections + sections
+
     # ---- overall: cumulative weekly points + season totals ----
     teams = []
     for t in league.teams:
@@ -212,11 +345,7 @@ def main():
                f'<tbody>{lb_body}</tbody></table></div>') if lb else \
         '<div class="sub">No completed weeks yet.</div>'
 
-    leaders = ""
-    for c, _ in CATS:
-        best = min(teams, key=lambda r: r["ranks"][c])
-        leaders += (f'<div class="card"><span>{c}</span><b>{html.escape(best["name"])}</b>'
-                    f'<small>{fmt(c, best["vals"][c])}</small></div>')
+    leaders = leader_cards(teams)
 
     def season_cells(r):
         return f'<td data-v="{r["w"]}">{rec(r["w"], r["l"], r["t"])}</td>'
@@ -255,6 +384,11 @@ th,td{{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;whit
 th{{cursor:pointer;position:sticky;top:0;background:var(--bg)}}
 td.name,th:nth-child(2){{text-align:left}}
 td.rk{{text-align:center;font-weight:600}}
+.pgrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px}}
+.pcard{{background:var(--card);border-radius:8px;padding:8px}} .ph{{font-weight:700;margin-bottom:4px}}
+.pcard ol{{margin:0;padding-left:20px;font-size:13px}} .pcard li{{padding:2px 0}}
+.pcard li span{{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}}
+.pcard li b{{float:right}}
 sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 </style></head><body>
 <h1>8-Cat League</h1>
