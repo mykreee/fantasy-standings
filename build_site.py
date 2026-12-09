@@ -46,7 +46,7 @@ def fmt(cat, v):
     if v is None:
         return "–"
     if cat in PCT:
-        return f"{v * 100:.1f}%" if v <= 1.0 else f"{v:.1f}%"
+        return f"{v * 100:.4f}%" if v <= 1.0 else f"{v:.4f}%"
     return f"{v:,.0f}"
 
 
