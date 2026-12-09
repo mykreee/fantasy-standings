@@ -15,7 +15,7 @@ except Exception:  # fall back to raw ids
 ET = ZoneInfo("America/New_York")
 
 LEAGUE_ID = int(os.environ["LEAGUE_ID"])
-YEAR = int(os.environ.get("YEAR", "2027"))  # ESPN uses the season's END year (2026-27 = 2027)
+YEAR = int(os.environ.get("YEAR") or "2027")  # ESPN uses the season's END year (2026-27 = 2027)
 ESPN_S2 = os.environ.get("ESPN_S2") or None  # only needed for private leagues
 SWID = os.environ.get("SWID") or None
 
@@ -97,6 +97,8 @@ def get_week(league, p):
         home, away = b.home_team, b.away_team
         if not hasattr(home, "team_name") or not hasattr(away, "team_name"):
             continue  # bye week
+        # a matchup is final only once ESPN names a winner (or a tie); a missing/unknown value counts as not final
+        final = str(getattr(b, "winner", "UNDECIDED")).upper() in ("HOME", "AWAY", "TIE")
         for me, stats in ((home, b.home_stats), (away, b.away_stats)):
             stats = stats or {}
             res = {c: get_result(stats, k) for c, k in CATS}
@@ -106,6 +108,7 @@ def get_week(league, p):
                 "w": sum(1 for r in res.values() if r == "WIN"),
                 "l": sum(1 for r in res.values() if r == "LOSS"),
                 "t": sum(1 for r in res.values() if r == "TIE"),
+                "final": final,
             })
     if not rows or all(v is None for r in rows for v in r["vals"].values()):
         return None
@@ -164,7 +167,7 @@ def leader_cards(rows):
 
 
 # Minimum attempts (FGA, FTA) for a player to be ranked in FG% / FT%; adjust to taste.
-MIN_ATT = {"day": (5, 2), "week": (20, 8), "season": (100, 40)}
+MIN_ATT = {"day": (5, 4), "week": (20, 8), "season": (100, 40)}
 _debug_printed = False
 
 
@@ -249,11 +252,32 @@ def pro_name(tid):
     return PRO_TEAM_MAP.get(tid, str(tid))
 
 
+def week_days(league, current, sp):
+    """All scoring days (played and upcoming) of matchup week `current`.
+    league.matchup_ids only lists days that already have scores, so prefer ESPN's full
+    matchup-period settings and fall back to padding out the played days to a full week."""
+    mp = getattr(getattr(league, "settings", None), "matchup_periods", None) or {}
+    full = mp.get(str(current)) or mp.get(current)
+    try:
+        full = sorted(int(x) for x in full) if full else []
+    except (TypeError, ValueError):
+        full = []
+    if full:
+        return full
+    played = (getattr(league, "matchup_ids", None) or {}).get(current)
+    played = sorted(int(x) for x in played) if played else []
+    if played:
+        # assume a 7-day week, or the length of an earlier full week if there is one
+        lens = [len(v) for k, v in (getattr(league, "matchup_ids", None) or {}).items() if k < current and v]
+        n = max(lens) if lens else 7
+        return list(range(played[0], played[0] + max(n, len(played))))
+    return list(range(sp, sp + 7))
+
+
 def schedule_section(league, current, sp):
     """One tab: fantasy matchups, NBA game calendar, games-per-team and back-to-back tables."""
     ps = getattr(league, "pro_schedule", None) or {}
-    ids = (getattr(league, "matchup_ids", None) or {}).get(current)
-    days = sorted(int(x) for x in ids) if ids else list(range(sp, sp + 7))
+    days = week_days(league, current, sp)
 
     games = {d: {} for d in days}  # day -> {(away, home): tip-off ms}
     for tid, by_period in ps.items():
@@ -363,7 +387,8 @@ def main():
     sections = ""
     buttons = '<button data-t="overall" class="on">Overall</button>'
     for p, rows in sorted(weeks.items()):
-        decided = all(r["w"] + r["l"] + r["t"] == len(CATS) for r in rows)
+        # past weeks are always final; the current week is final only when every matchup has a winner
+        decided = all(r.get("final") for r in rows)
         live = (p == current) and not decided
         rank_rows(rows)
         if not live:
