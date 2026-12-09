@@ -115,6 +115,67 @@ def get_week(league, p):
     return rows
 
 
+def live_week_totals(league, p, sp, rows):
+    """ESPN's matchup totals can lag until a day is finalized. For a week still in progress,
+    rebuild each team's totals by adding up every day's started players (bench/IR excluded),
+    then recompute each matchup's category W-L-T. Returns True if rows were updated."""
+    keys = [k for _, ks in CATS for k in ks if k not in PCT] + ["FGM", "FGA", "FTM", "FTA"]
+    days = [d for d in week_days(league, p, sp) if d <= sp]
+    tot = {}
+    try:
+        for d in days:
+            for b in league.box_scores(scoring_period=d, matchup_total=False):
+                for team, lineup in ((b.home_team, getattr(b, "home_lineup", [])),
+                                     (b.away_team, getattr(b, "away_lineup", []))):
+                    if not hasattr(team, "team_name"):
+                        continue
+                    t = tot.setdefault(team.team_name, {k: 0.0 for k in keys})
+                    for pl in lineup:
+                        if getattr(pl, "slot_position", "") in ("BE", "IR"):
+                            continue
+                        bd = pl.points_breakdown or {}
+                        for k in keys:
+                            t[k] += get_stat(bd, [k]) or 0.0
+    except Exception as e:
+        print(f"Week {p}: live totals failed, using ESPN's totals ({e})")
+        return False
+    if not tot or not all(r["name"] in tot for r in rows):
+        print(f"Week {p}: live totals incomplete, using ESPN's totals")
+        return False
+    for r in rows:
+        t = tot[r["name"]]
+        vals = {}
+        for c, ks in CATS:
+            if c == "FG%":
+                vals[c] = t["FGM"] / t["FGA"] if t["FGA"] else None
+            elif c == "FT%":
+                vals[c] = t["FTM"] / t["FTA"] if t["FTA"] else None
+            else:
+                vals[c] = sum(t[k] for k in ks if k in t)
+        r["vals"] = vals
+    # matchup category record: compare each team with its opponent
+    for b in league.box_scores(matchup_period=p):
+        h, a = b.home_team, b.away_team
+        if not hasattr(h, "team_name") or not hasattr(a, "team_name"):
+            continue
+        hr = next((r for r in rows if r["name"] == h.team_name), None)
+        ar = next((r for r in rows if r["name"] == a.team_name), None)
+        if not hr or not ar:
+            continue
+        for x in (hr, ar):
+            x["w"] = x["l"] = x["t"] = 0
+        for c, _ in CATS:
+            hv, av = hr["vals"][c], ar["vals"][c]
+            if hv is None or av is None or hv == av:
+                hr["t"] += 1; ar["t"] += 1
+            elif hv > av:
+                hr["w"] += 1; ar["l"] += 1
+            else:
+                hr["l"] += 1; ar["w"] += 1
+    print(f"Week {p}: live totals built from {len(days)} days of player box scores")
+    return True
+
+
 def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team"):
     """Category-rank grid. rows must already be ranked/sorted."""
     n = len(rows)
@@ -396,6 +457,9 @@ def main():
         # past weeks are always final; the current week is final only when every matchup has a winner
         decided = all(r.get("final") for r in rows)
         live = (p == current) and not decided
+        if live:
+            sp0 = int(getattr(league, "scoringPeriodId", 0) or 0)
+            live_week_totals(league, p, sp0, rows)
         rank_rows(rows)
         if not live:
             for r in rows:
