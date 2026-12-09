@@ -475,7 +475,7 @@ def player_detail(league, team, pl, log, days, dates, sp):
     return (
         f'<div class="pd"><h3 style="margin-top:0">{html.escape(pl.name)}</h3>'
         f'<div class="sub">{getattr(pl, "position", "")} · {pl.proTeam} · {html.escape(team.team_name)} '
-        f'({getattr(pl, "lineupSlot", "") or "n/a"}){inj}</div>'
+        f'{"" if team.team_name == FA_LABEL else "(" + (getattr(pl, "lineupSlot", "") or "n/a") + ")"}{inj}</div>'
         f'<h4>Stats</h4>{stats_tbl}'
         f'<h4>This week: {n_pl} played, {n_up} to go</h4>'
         f'<div class="wrap"><table><thead><tr><th class="l">Day</th><th class="l">Opponent</th>'
@@ -521,8 +521,25 @@ STATUS_LABEL = {"OUT": "Out", "DAY_TO_DAY": "Day-to-day", "SUSPENSION": "Suspend
 MAX_NEWS_LOOKUPS = 60
 FA_POOL = 300  # how many of the most-owned free agents/waiver players to check for injuries
 FA_LABEL = "Free agent"
+FA_TEAM = type("FATeam", (), {"team_name": FA_LABEL})  # stand-in "team" for free agents
+_FA = {}
+
+
+def get_free_agents(league):
+    """Most-owned free agents / waiver players, fetched once per run."""
+    if "pl" not in _FA:
+        try:
+            _FA["pl"] = list(league.free_agents(size=FA_POOL))
+        except Exception as e:
+            print(f"Free agents: could not load ({e})")
+            _FA["pl"] = []
+    return _FA["pl"]
 HINT_RE = re.compile(r"(until|return|re-?evaluat|week-to-week|day-to-day|\bweeks?\b|\bmonths?\b|rest of the (?:season|year)"
                      r"|for the season|indefinite|timetable|expected to (?:miss|be out)|out for|will miss|sidelined)", re.I)
+
+
+SEASON_RE = re.compile(r"(rest of the (?:season|year)|for the (?:season|year)|season-ending|"
+                       r"out for the (?:season|year)|done for the (?:season|year))", re.I)
 
 
 def fetch_news(league, pid, limit=3):
@@ -586,6 +603,13 @@ def injury_section(league):
     pro_ids = {v: k for k, v in PRO_TEAM_MAP.items()}
     today = datetime.datetime.now(ET).date()
     seen_status = set()
+    season_end = None  # date of the last scheduled NBA game
+    for byp in ps.values():
+        for games in (byp or {}).values():
+            for g in games or []:
+                gd = datetime.datetime.fromtimestamp(g["date"] / 1000, tz=ET).date()
+                if season_end is None or gd > season_end:
+                    season_end = gd
 
     def upcoming_games(pro_team):
         tid = pro_ids.get(pro_team)
@@ -611,11 +635,8 @@ def injury_section(league):
     for t in league.teams:
         for pl in t.roster:
             add(pl, t.team_name, getattr(pl, "lineupSlot", "") or "")
-    try:
-        for pl in league.free_agents(size=FA_POOL):
-            add(pl, FA_LABEL, "", fa=True)
-    except Exception as e:
-        print(f"Injuries: could not load free agents ({e})")
+    for pl in get_free_agents(league):
+        add(pl, FA_LABEL, "", fa=True)
     print("Injuries: statuses seen:", sorted(seen_status), f"({len(entries)} players)")
 
     # ESPN player-card data: season rating (for sorting), ownership, and a return date if it has one
@@ -672,13 +693,16 @@ def injury_section(league):
     def fmt_date(d):
         return f"{d:%a} {d.month}/{d.day}"
 
-    def ret_text(e):
-        exp = e["exp"]
-        if exp:
-            days = (exp - today).days
-            when = "due back" if days <= 0 else f"in {days} day{'s' if days != 1 else ''}"
-            return f"{fmt_date(exp)} ({when})"
-        return e["hint"] or "No timetable"
+    def is_season(e):
+        """Out for the season: ESPN's return date is after the last NBA game, or the news says so."""
+        if e["exp"]:
+            return season_end is not None and e["exp"] > season_end
+        return bool(SEASON_RE.search(e["hint"] or ""))
+
+    def ret_html(e):
+        if is_season(e):
+            return '<b class="warn">Season</b>'
+        return html.escape(fmt_date(e["exp"])) if e["exp"] else "TBD"
 
     def avg_line(pl):
         avg = season_avg(pl)
@@ -711,8 +735,9 @@ def injury_section(league):
                 + html.escape(e["team"]) + '</div>') if in_lineup else ""
         return (f'<div class="panel">{warn}'
                 f'<div><b>Status:</b> {html.escape(STATUS_LABEL.get(e["st"], e["st"].title()))}</div>'
-                f'<div><b>Expected return:</b> {html.escape(ret_text(e))}'
-                f'{" <small>(from news)</small>" if e["hint"] else ""}</div>{missed}{rank}'
+                f'<div><b>Expected return:</b> {ret_html(e)}</div>'
+                f'{"<div><b>News timeline:</b> " + html.escape(e["hint"]) + "</div>" if e["hint"] else ""}'
+                f'{missed}{rank}'
                 f'<div><b>Fantasy team:</b> {html.escape(e["team"])} ({html.escape(e["slot"] or "–")})</div>'
                 f'<div><b>Next games:</b> {html.escape(nxt)}</div>'
                 f'<div><b>Season averages:</b> {avg_line(pl)}</div>'
@@ -729,9 +754,7 @@ def injury_section(league):
             team = f"<i>{html.escape(e['team'])}</i>" if e["fa"] else html.escape(e["team"])
             slot = "<b class=warn>" + html.escape(e["slot"]) + "</b>" if lineup else \
                 html.escape(e["slot"] or ("FA" if e["fa"] else "–"))
-            ret = html.escape(ret_text(e))
-            if e["hint"]:
-                ret = f'<span class="hint">{ret}</span>'
+            ret = ret_html(e)
             body += (f'<tr class="pl{fa}"><td class="name"><a class="plink">{html.escape(pl.name)}</a></td>'
                      f'<td>{"#" + str(e["rank"]) if e["rank"] else "–"}</td>'
                      f'<td>{html.escape(pl.proTeam)}</td><td>{team}</td><td>{slot}</td>'
@@ -747,7 +770,7 @@ def injury_section(league):
         f'<section id="injuries" hidden><h2>Injuries</h2>'
         f'<div class="sub">Sorted best to worst by {html.escape(basis)}. Click a name for injury news, games '
         f'missed and season averages. A <b class="warn">red</b> slot means the player is in an active lineup '
-        f'spot. Italic "expected return" text is a timeline taken from ESPN news when ESPN has no date. '
+        f'spot. Expected return is a date; <b class="warn">Season</b> means out for the season and TBD means no date yet. '
         f'Free agents are the {FA_POOL} most-owned available players.</div>'
         f'<label class="sub"><input type="checkbox" id="fa-toggle" checked> Show free agents</label>'
         f'<h3>Out ({len(outs)})</h3>{table(outs)}'
@@ -881,47 +904,140 @@ def _cell(d, key, avg):
     return _cv(d, key, avg), (v if v is not None else -1)
 
 
+def player_pool(league):
+    """(owner label, player, is_free_agent) for every rostered player, then the free agents."""
+    pool = [(t.team_name, pl, False) for t in league.teams for pl in t.roster]
+    return pool + [(FA_LABEL, pl, True) for pl in get_free_agents(league)]
+
+
 def all_players_section(league):
-    """One tab with every rostered player's stats; a dropdown switches the stat split."""
+    """One tab with every player's stats. Dropdowns: stat split, and rostered / free agents / both."""
     heads = ["MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FG", "FG%", "FT", "FT%", "TO"]
     head = ('<th class="l">Player</th><th class="l">NBA</th><th class="l">Fantasy team</th><th>GP</th>'
             + "".join(f"<th>{h}</th>" for h in heads))
+    pool = player_pool(league)
     tables, opts = "", ""
     for i, (label, key, kind) in enumerate(ALL_SPLITS):
         avg = kind == "avg"
         rows = []
-        for t in league.teams:
-            for pl in t.roster:
-                sp_ = (getattr(pl, "stats", None) or {}).get(f"{YEAR}_{key}") or {}
-                d = sp_.get(kind)
-                if not d:
-                    continue
-                gp = get_stat(sp_.get("total") or {}, ["GP"])
-                cells = [(str(int(gp)) if gp else "–", gp or 0)]
-                cells += [_cell(d, c, avg) for c in ("MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM")]
-                cells += [(_pair(d, "FGM", "FGA", avg), get_stat(d, ["FGM"]) or 0), _cell(d, "FG%", avg),
-                          (_pair(d, "FTM", "FTA", avg), get_stat(d, ["FTM"]) or 0), _cell(d, "FT%", avg),
-                          _cell(d, "TO", avg)]
-                rows.append((get_stat(d, ["PTS"]) or 0, pl, t, cells))
+        for owner, pl, fa in pool:
+            sp_ = (getattr(pl, "stats", None) or {}).get(f"{YEAR}_{key}") or {}
+            d = sp_.get(kind)
+            if not d:
+                continue
+            gp = get_stat(sp_.get("total") or {}, ["GP"])
+            cells = [(str(int(gp)) if gp else "–", gp or 0)]
+            cells += [_cell(d, c, avg) for c in ("MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM")]
+            cells += [(_pair(d, "FGM", "FGA", avg), get_stat(d, ["FGM"]) or 0), _cell(d, "FG%", avg),
+                      (_pair(d, "FTM", "FTA", avg), get_stat(d, ["FTM"]) or 0), _cell(d, "FT%", avg),
+                      _cell(d, "TO", avg)]
+            rows.append((get_stat(d, ["PTS"]) or 0, pl, owner, fa, cells))
         rows.sort(key=lambda r: -r[0])
         body = ""
-        for _, pl, t, cells in rows:
+        for _, pl, owner, fa, cells in rows:
             nm = html.escape(pl.name)
             if pl.playerId in PD:
                 nm = f'<span class="pn" data-pid="{pl.playerId}">{nm}</span>'
-            body += (f'<tr><td class="l">{nm}</td><td class="l">{pl.proTeam}</td>'
-                     f'<td class="l">{html.escape(t.team_name)}</td>'
+            body += (f'<tr class="{"fa" if fa else "ro"}"><td class="l">{nm}</td><td class="l">{pl.proTeam}</td>'
+                     f'<td class="l">{html.escape(owner)}</td>'
                      + "".join(f'<td data-v="{v}">{txt}</td>' for txt, v in cells) + "</tr>")
         tables += (f'<div class="wrap apt" data-i="{i}"{"" if i == 0 else " hidden"}>'
                    f'<table class="sortable"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
         opts += f'<option value="{i}">{label}</option>'
-    return (f'<section id="allp" hidden><h2>All players</h2>'
-            f'<div class="sub">Every player on a roster in this league. Click a column to sort, '
-            f'click a name for full stats and this week\'s games.</div>'
+    return (f'<section id="allp" hidden data-own="ro"><h2>All players</h2>'
+            f'<div class="sub">Click a column to sort, click a name for full stats and this week\'s games. '
+            f'Free agents are the {FA_POOL} most-owned available players.</div>'
+            f'<select id="apown"><option value="ro">Rostered players</option>'
+            f'<option value="fa">Free agents</option><option value="both">Both</option></select> '
             f'<select id="apsel">{opts}</select> '
             f'<input id="apq" placeholder="Search player, NBA team or fantasy team..." '
             f'style="width:100%;max-width:340px;padding:6px;margin:0 0 8px 6px">{tables}</section>')
 
+
+CMP_SPLITS = (("season", "total", "avg"), ("l7", "last_7", "avg"), ("l15", "last_15", "avg"), ("l30", "last_30", "avg"))
+CMP_KEYS = ["GP", "MIN", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FGM", "FGA", "FG%", "FTM", "FTA", "FT%", "TO"]
+
+
+def compare_data(league):
+    """{playerId: {n: name, t: NBA team, o: owner, s: {split: [values in CMP_KEYS order]}}} for the compare tool."""
+    out = {}
+    for owner, pl, fa in player_pool(league):
+        stats = getattr(pl, "stats", None) or {}
+        splits = {}
+        for sk, key, kind in CMP_SPLITS:
+            sp_ = stats.get(f"{YEAR}_{key}") or {}
+            d = sp_.get(kind)
+            if not d:
+                splits[sk] = None
+                continue
+            row = [get_stat(sp_.get("total") or {}, ["GP"])]
+            for k in CMP_KEYS[1:]:
+                v = get_stat(d, ["3PM", "3PTM"] if k == "3PM" else [k])
+                row.append(None if v is None else round(v, 4))
+            splits[sk] = row
+        if any(splits.values()):
+            out[pl.playerId] = {"n": pl.name, "t": pl.proTeam, "o": owner, "s": splits}
+    return out
+
+
+def compare_section():
+    ins = "".join(f'<input class="cmpin" list="cmpl" placeholder="Player {i}" autocomplete="off">' for i in range(1, 5))
+    return ('<section id="compare" hidden><h2>Compare players</h2>'
+            '<div class="sub">Start typing a name and pick from the list (rostered players and free agents). '
+            'Pick 2-4 players. Green marks the best value in each row; the last row counts how many of the 8 '
+            'categories each player leads.</div>'
+            f'<div class="cmpbar">{ins}<select id="cmpsplit"><option value="all">All splits</option>'
+            '<option value="season">Season</option><option value="l7">Last 7</option>'
+            '<option value="l15">Last 15</option><option value="l30">Last 30</option></select>'
+            '<button id="cmpclr">Clear</button></div><datalist id="cmpl"></datalist>'
+            '<div id="cmpout"><div class="sub">Pick at least two players.</div></div></section>')
+
+
+CMP_JS = """
+const CMP=__CMP__;
+const CK=['GP','MIN','PTS','REB','AST','STL','BLK','3PM','FGM','FGA','FG%','FTM','FTA','FT%','TO'];
+const CATK=['PTS','REB','AST','STL','BLK','3PM','FG%','FT%'];
+const SPN={season:'Season average',l7:'Last 7',l15:'Last 15',l30:'Last 30'};
+const cmpLab=id=>CMP[id].n+' ('+CMP[id].t+') \u2013 '+CMP[id].o;
+const byLab={};
+const cdl=document.getElementById('cmpl');
+if(cdl)for(const id in CMP){const l=cmpLab(id);byLab[l]=id;const o=document.createElement('option');o.value=l;cdl.appendChild(o);}
+const cv=(id,sp,k)=>{const r=CMP[id].s[sp];return r?r[CK.indexOf(k)]:null;};
+const cf=(k,v)=>{if(v===null||v===undefined)return '\u2013';if(k==='FG%'||k==='FT%')return (v<=1?v*100:v).toFixed(2)+'%';if(k==='GP')return String(Math.round(v));return v.toFixed(1);};
+const cpair=(id,sp,m,a)=>{const x=cv(id,sp,m),y=cv(id,sp,a);return (x===null||y===null)?'\u2013':x.toFixed(1)+'/'+y.toFixed(1);};
+function cmpTable(ids,sp){
+ const best={};
+ CATK.concat(['TO']).forEach(k=>{const vs=ids.map(i=>cv(i,sp,k)).filter(v=>v!==null);
+  best[k]=vs.length?(k==='TO'?Math.min(...vs):Math.max(...vs)):null;});
+ const isBest=(i,k)=>{const v=cv(i,sp,k);return v!==null&&best[k]!==null&&v===best[k];};
+ const led=ids.map(i=>CATK.filter(k=>isBest(i,k)).length);
+ const row=(lab,fn,hk)=>'<tr><td class="l">'+lab+'</td>'+ids.map(i=>'<td'+(hk&&isBest(i,hk)?' class="best"':'')+'>'+fn(i)+'</td>').join('')+'</tr>';
+ let h='<h3>'+SPN[sp]+'</h3><div class="wrap"><table class="cmp"><thead><tr><th class="l"></th>'+
+  ids.map(i=>'<th><span class="pn" data-pid="'+i+'">'+CMP[i].n+'</span><br><small>'+CMP[i].t+' \u00b7 '+CMP[i].o+'</small></th>').join('')+'</tr></thead><tbody>';
+ [['GP'],['MIN']].forEach(r=>{h+=row(r[0],i=>cf(r[0],cv(i,sp,r[0])));});
+ ['PTS','REB','AST','STL','BLK','3PM'].forEach(k=>{h+=row(k,i=>cf(k,cv(i,sp,k)),k);});
+ h+=row('FG',i=>cpair(i,sp,'FGM','FGA'));
+ h+=row('FG%',i=>cf('FG%',cv(i,sp,'FG%')),'FG%');
+ h+=row('FT',i=>cpair(i,sp,'FTM','FTA'));
+ h+=row('FT%',i=>cf('FT%',cv(i,sp,'FT%')),'FT%');
+ h+=row('TO (lower is better)',i=>cf('TO',cv(i,sp,'TO')),'TO');
+ h+='<tr class="led"><td class="l">Categories led</td>'+led.map(n=>'<td><b>'+n+'/8</b></td>').join('')+'</tr>';
+ return h+'</tbody></table></div>';
+}
+function cmpRender(){
+ const ids=[...document.querySelectorAll('.cmpin')].map(i=>byLab[i.value]).filter((v,j,a)=>v&&a.indexOf(v)===j);
+ const out=document.getElementById('cmpout');if(!out)return;
+ if(ids.length<2){out.innerHTML='<div class="sub">Pick at least two players.</div>';return;}
+ const sel=document.getElementById('cmpsplit').value;
+ out.innerHTML=(sel==='all'?['season','l7','l15','l30']:[sel]).map(sp=>cmpTable(ids,sp)).join('');
+}
+document.querySelectorAll('.cmpin').forEach(i=>i.addEventListener('input',cmpRender));
+const cs=document.getElementById('cmpsplit');if(cs)cs.addEventListener('change',cmpRender);
+const cc=document.getElementById('cmpclr');
+if(cc)cc.addEventListener('click',()=>{document.querySelectorAll('.cmpin').forEach(i=>i.value='');cmpRender();});
+const apo=document.getElementById('apown');
+if(apo)apo.addEventListener('change',()=>{document.getElementById('allp').dataset.own=apo.value;});
+"""
 
 def main():
     league = League(league_id=LEAGUE_ID, year=YEAR, espn_s2=ESPN_S2, swid=SWID)
@@ -990,6 +1106,8 @@ def main():
         for t in league.teams:
             for pl in t.roster:
                 PD[pl.playerId] = player_detail(league, t, pl, log, days, dates, sp)
+        for pl in get_free_agents(league):
+            PD[pl.playerId] = player_detail(league, FA_TEAM, pl, log, days, dates, sp)
         print(f"Player pop-ups built for {len(PD)} players")
     except Exception as e:
         print(f"Player pop-ups: could not build ({e})")
@@ -1038,11 +1156,18 @@ def main():
             f'{player_sections}</section>')
         pstats_button = '<button data-t="pstats">Player stats</button>'
     allp_section, allp_button = "", ""
+    cmp_section, cmp_button, cmp_data = "", "", {}
     try:
         allp_section = all_players_section(league)
         allp_button = '<button data-t="allp">All players</button>'
     except Exception as e:
         print(f"All players: could not build ({e})")
+    try:
+        cmp_data = compare_data(league)
+        cmp_section = compare_section()
+        cmp_button = '<button data-t="compare">Compare</button>'
+    except Exception as e:
+        print(f"Compare: could not build ({e})")
     sched_section, sched_button = "", ""
     try:
         sched_section = schedule_section(league, current, sp)
@@ -1056,8 +1181,8 @@ def main():
     except Exception as e:
         print(f"Injuries: could not build ({e})")
     buttons = buttons.replace("Overall</button>", "Overall</button>" + sched_button + inj_button
-                              + pstats_button + allp_button + weeks_button, 1)
-    sections = sched_section + inj_section + pstats_section + allp_section + weeks_section
+                              + pstats_button + allp_button + cmp_button + weeks_button, 1)
+    sections = sched_section + inj_section + pstats_section + allp_section + cmp_section + weeks_section
 
     # ---- overall: cumulative weekly points + season totals ----
     teams = []
@@ -1103,6 +1228,7 @@ def main():
         f'{rank_table(teams)}</section>')
 
     pd_json = json.dumps(PD).replace("</", "<\\/")
+    cmp_json = json.dumps(cmp_data, separators=(",", ":")).replace("</", "<\\/")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1119,7 +1245,12 @@ h1{{margin:0 0 4px}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(
 .snav{{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 14px}}
 .snav button{{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:14px;padding:4px 12px;cursor:pointer}}
 .snav button.on{{background:var(--on);color:var(--onfg)}}
-td.l,th.l{{text-align:left}} .pcard table td{{padding:3px 6px;font-size:13px}}
+td.l,th.l{{text-align:left}}
+#allp[data-own=ro] tr.fa{{display:none}} #allp[data-own=fa] tr.ro{{display:none}}
+.cmpbar{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}} .cmpbar input{{padding:6px;min-width:200px;flex:1}}
+.cmpbar select,.cmpbar button{{padding:6px 10px}}
+table.cmp td,table.cmp th{{text-align:center}} table.cmp td.l,table.cmp th.l{{text-align:left}}
+table.cmp td.best{{background:hsl(120 55% 45% / .4);font-weight:700}} table.cmp tr.led td{{border-top:2px solid var(--line)}} .pcard table td{{padding:3px 6px;font-size:13px}}
 .leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:8px}}
 .card{{background:var(--card);border-radius:8px;padding:8px;display:flex;flex-direction:column}}
 .card span{{color:var(--mut);font-size:12px}} .card small{{color:var(--mut)}}
@@ -1178,6 +1309,7 @@ const show=id=>{{
  history.replaceState(null,'','#'+(pane||top));
 }};
 document.querySelectorAll('.nav button,.snav button').forEach(b=>b.addEventListener('click',()=>show(b.dataset.t)));
+""" + CMP_JS.replace("__CMP__", cmp_json) + f"""
 const aps=document.getElementById('apsel');
 if(aps)aps.addEventListener('change',()=>document.querySelectorAll('.apt').forEach(t=>t.hidden=t.dataset.i!==aps.value));
 const apq=document.getElementById('apq');
