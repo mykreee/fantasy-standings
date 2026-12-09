@@ -189,9 +189,11 @@ def live_week_totals(league, p, sp, rows):
     return True
 
 
-def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team"):
-    """Category-rank grid. rows must already be ranked/sorted."""
-    n = len(rows)
+def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team", n_total=None):
+    """Category-rank grid. rows must already be ranked/sorted.
+    n_total = size of the full ranked pool when only the top rows are shown, so colors
+    run green (1st) to red (last of the whole pool), not last of the rows displayed."""
+    n = n_total or len(rows)
     head = "".join(f"<th>{c}</th>" for c, _ in CATS)
     body = ""
     for r in rows:
@@ -354,7 +356,7 @@ def player_section(sid, title, sub, rows):
         f'category (same as the teams); ranks add up to points, lowest wins. '
         f'FG%/FT% need a minimum number of attempts ({PER_GAME_MIN[0]} FGA and {PER_GAME_MIN[1]} FTA for each game played): players below it are marked * and ranked under everyone who '
         f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage. Click a player\'s name for full stats and this week\'s games.</div>'
-        f'{grid_table(ranked[:5], name_head="Player")}</section>')
+        f'{grid_table(ranked[:5], name_head="Player", n_total=len(rows))}</section>')
 
 
 def week_log(league, current, sp, days):
