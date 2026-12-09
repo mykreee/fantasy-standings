@@ -186,8 +186,11 @@ def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team"):
         cells = ""
         for c, _ in CATS:
             rk = r["ranks"][c]
-            cells += (f'<td style="{grad(rk, n)}" data-v="{-rk}">{fmt(c, r["vals"][c])}'
-                      f'<sup>{num(rk)}</sup></td>')
+            star = "*" if c in r.get("unq", ()) else ""
+            att = (r.get("att") or {}).get(c)
+            att_html = f'<br><small class="att">{num(att[0])}/{num(att[1])}</small>' if att else ""
+            cells += (f'<td style="{grad(rk, n)}" data-v="{-rk}">{fmt(c, r["vals"][c])}{star}'
+                      f'<sup>{num(rk)}</sup>{att_html}</td>')
         body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
                  f'<td class="name">{html.escape(r["name"])}</td>{extra_cells(r)}{cells}'
                  f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td></tr>')
@@ -251,11 +254,17 @@ def make_player(name, team, d, scope):
         return None  # did not play
     min_fga, min_fta = MIN_ATT[scope]
     rv = dict(vals)
-    if fga is not None and fga < min_fga:
-        rv["FG%"] = None
-    if fta is not None and fta < min_fta:
-        rv["FT%"] = None
-    return {"name": f"{name} ({team})", "vals": vals, "rank_vals": rv}
+    att, unq = {}, set()
+    for cat, made, tried, lo in (("FG%", fgm, fga, min_fga), ("FT%", ftm, fta, min_fta)):
+        if tried is not None and made is not None:
+            att[cat] = (made, tried)
+        # Below the minimum attempts: still ranked by their percentage, but under everyone who
+        # qualified (the -10 offset), so 100% on 1 shot can't top the list and the order among
+        # the unqualified still follows the percentage.
+        if tried is not None and tried < lo and rv[cat] is not None:
+            rv[cat] = rv[cat] - 10
+            unq.add(cat)
+    return {"name": f"{name} ({team})", "vals": vals, "rank_vals": rv, "att": att, "unq": unq}
 
 
 def players_from_boxes(boxes, scope):
@@ -286,7 +295,7 @@ def players_from_rosters(league):
 def top5_cards(rows):
     out = ""
     for c, _ in CATS:
-        pool = [r for r in rows if r["rank_vals"][c] is not None]
+        pool = [r for r in rows if r["rank_vals"][c] is not None and c not in r.get("unq", ())]
         pool.sort(key=lambda r: -r["rank_vals"][c])
         items = "".join(
             f'<li><span>{html.escape(r["name"])}</span><b>{fmt(c, r["vals"][c])}</b></li>'
@@ -306,7 +315,8 @@ def player_section(sid, title, sub, rows):
         f'<h3>Top 5 players overall</h3>'
         f'<div class="sub">All {len(rows)} players who played are ranked 1-{len(rows)} in each '
         f'category (same as the teams); ranks add up to points, lowest wins. '
-        f'FG%/FT% need a minimum number of attempts.</div>'
+        f'FG%/FT% need a minimum number of attempts: players below it are marked * and ranked under everyone who '
+        f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage.</div>'
         f'{grid_table(ranked[:5], name_head="Player")}</section>')
 
 
@@ -349,6 +359,8 @@ STATUS_LABEL = {"OUT": "Out", "DAY_TO_DAY": "Day-to-day", "SUSPENSION": "Suspend
 MAX_NEWS_LOOKUPS = 60
 FA_POOL = 300  # how many of the most-owned free agents/waiver players to check for injuries
 FA_LABEL = "Free agent"
+HINT_RE = re.compile(r"(until|return|re-?evaluat|week-to-week|day-to-day|\bweeks?\b|\bmonths?\b|rest of the (?:season|year)"
+                     r"|for the season|indefinite|timetable|expected to (?:miss|be out)|out for|will miss|sidelined)", re.I)
 
 
 def fetch_news(league, pid, limit=3):
@@ -369,9 +381,45 @@ def fetch_news(league, pid, limit=3):
     return out
 
 
+def fetch_cards(league, ids):
+    """ESPN player-card data (rating, ownership, expected return) for player ids: {id: player dict}."""
+    out = {}
+    for i in range(0, len(ids), 40):
+        try:
+            data = league.espn_request.get_player_card(ids[i:i + 40], league.finalScoringPeriod)
+        except Exception as e:
+            print(f"Injuries: player-card lookup failed ({e})")
+            continue
+        for item in data.get("players", []):
+            out[item.get("id")] = item.get("player") or item
+    return out
+
+
+def parse_return_date(v):
+    """ESPN's expectedReturnDate is usually [year, month, day, ...]; tolerate a ms timestamp too."""
+    try:
+        if isinstance(v, (list, tuple)) and len(v) >= 3:
+            return datetime.date(int(v[0]), int(v[1]), int(v[2]))
+        if isinstance(v, (int, float)) and v > 1e9:
+            return datetime.datetime.fromtimestamp(v / (1000 if v > 1e11 else 1), tz=ET).date()
+    except Exception:
+        pass
+    return None
+
+
+def news_hint(items):
+    """First sentence in the latest news that talks about how long the player will be out."""
+    for n in items or []:
+        for sent in re.split(r"(?<=[.!?])\s+", f'{n["headline"]}. {n["story"]}'):
+            if HINT_RE.search(sent):
+                sent = sent.strip()
+                return sent if len(sent) <= 120 else sent[:117].rstrip() + "..."
+    return ""
+
+
 def injury_section(league):
-    """Tab listing every rostered player who is out, then everyone day-to-day, with expected
-    return dates. Click a player's name for injury news, games missed and season averages."""
+    """Tab listing every rostered player (and top free agents) who is out, then everyone day-to-day,
+    best player first, with expected return. Click a name for news, games missed and averages."""
     ps = getattr(league, "pro_schedule", None) or {}
     pro_ids = {v: k for k, v in PRO_TEAM_MAP.items()}
     today = datetime.datetime.now(ET).date()
@@ -380,61 +428,99 @@ def injury_section(league):
     def upcoming_games(pro_team):
         tid = pro_ids.get(pro_team)
         out = []
-        for by_day in [(ps.get(tid) or {})]:
-            for games in by_day.values():
-                for g in games or []:
-                    dt = datetime.datetime.fromtimestamp(g["date"] / 1000, tz=ET)
-                    if dt.date() >= today:
-                        opp = g["awayProTeamId"] if g["homeProTeamId"] == tid else g["homeProTeamId"]
-                        out.append((dt, ("vs " if g["homeProTeamId"] == tid else "@ ") + pro_name(opp)))
+        for games in (ps.get(tid) or {}).values():
+            for g in games or []:
+                dt = datetime.datetime.fromtimestamp(g["date"] / 1000, tz=ET)
+                if dt.date() >= today:
+                    opp = g["awayProTeamId"] if g["homeProTeamId"] == tid else g["homeProTeamId"]
+                    out.append((dt, ("vs " if g["homeProTeamId"] == tid else "@ ") + pro_name(opp)))
         return sorted(out)
+
+    def add(pl, team, slot, fa=False):
+        st = (getattr(pl, "injuryStatus", "") or "ACTIVE").upper()
+        if st == "ACTIVE":
+            return
+        seen_status.add(st)
+        entries.append({"pl": pl, "team": team, "st": st, "exp": getattr(pl, "expected_return_date", None),
+                        "games": upcoming_games(pl.proTeam), "slot": slot, "fa": fa,
+                        "rank": None, "own": None, "hint": ""})
 
     entries = []
     for t in league.teams:
         for pl in t.roster:
-            st = (getattr(pl, "injuryStatus", "") or "ACTIVE").upper()
-            if st == "ACTIVE":
-                continue
-            seen_status.add(st)
-            exp = getattr(pl, "expected_return_date", None)
-            games = upcoming_games(pl.proTeam)
-            missed = sum(1 for dt, _ in games if dt.date() < exp) if exp else None
-            entries.append({"pl": pl, "team": t.team_name, "st": st, "exp": exp,
-                            "games": games, "missed": missed,
-                            "slot": getattr(pl, "lineupSlot", "") or ""})
+            add(pl, t.team_name, getattr(pl, "lineupSlot", "") or "")
     try:
         for pl in league.free_agents(size=FA_POOL):
-            st = (getattr(pl, "injuryStatus", "") or "ACTIVE").upper()
-            if st == "ACTIVE":
-                continue
-            seen_status.add(st)
-            exp = getattr(pl, "expected_return_date", None)
-            games = upcoming_games(pl.proTeam)
-            missed = sum(1 for dt, _ in games if dt.date() < exp) if exp else None
-            entries.append({"pl": pl, "team": FA_LABEL, "st": st, "exp": exp,
-                            "games": games, "missed": missed, "slot": "", "fa": True})
+            add(pl, FA_LABEL, "", fa=True)
     except Exception as e:
         print(f"Injuries: could not load free agents ({e})")
     print("Injuries: statuses seen:", sorted(seen_status), f"({len(entries)} players)")
 
+    # ESPN player-card data: season rating (for sorting), ownership, and a return date if it has one
+    cards = fetch_cards(league, [e["pl"].playerId for e in entries])
+    for e in entries:
+        raw = cards.get(e["pl"].playerId) or {}
+        if not e["exp"]:
+            e["exp"] = parse_return_date(raw.get("expectedReturnDate"))
+        e["rank"] = ((raw.get("ratings") or {}).get("0") or {}).get("totalRanking")
+        e["own"] = (raw.get("ownership") or {}).get("percentOwned")
+
+    # news (injury specifics + a return timeline when there is no date)
     news = {}
     for e in sorted(entries, key=lambda e: e["st"] not in OUT_STATUSES)[:MAX_NEWS_LOOKUPS]:
         news[e["pl"].playerId] = fetch_news(league, e["pl"].playerId)
+    for e in entries:
+        e["hint"] = "" if e["exp"] else news_hint(news.get(e["pl"].playerId))
+        e["missed"] = sum(1 for dt, _ in e["games"] if dt.date() < e["exp"]) if e["exp"] else None
+    print(f"Injuries: {sum(1 for e in entries if e['exp'])} with a return date, "
+          f"{sum(1 for e in entries if not e['exp'] and e['hint'])} with a timeline from news, "
+          f"{sum(1 for e in entries if e['rank'])} with an ESPN rating")
+
+    # best-to-worst sort key: ESPN season rating, else ownership %, else season stats
+    def season_avg(pl):
+        return ((pl.stats.get(f"{YEAR}_total") or {}).get("avg")) or {}
+
+    pool = [season_avg(e["pl"]) for e in entries if season_avg(e["pl"])]
+    zs = {}
+    for c, ks in CATS:
+        xs = [v for v in (get_stat(a, ks) for a in pool) if v is not None]
+        if len(xs) > 1:
+            mu = sum(xs) / len(xs)
+            sd = (sum((x - mu) ** 2 for x in xs) / len(xs)) ** 0.5 or 1
+            zs[c] = (mu, sd)
+
+    def zscore(pl):
+        a = season_avg(pl)
+        return sum((get_stat(a, ks) - zs[c][0]) / zs[c][1] for c, ks in CATS
+                   if c in zs and get_stat(a, ks) is not None) if a else -99
+
+    have_rank = sum(1 for e in entries if e["rank"]) >= max(1, len(entries) // 2)
+    have_own = sum(1 for e in entries if e["own"] is not None) >= max(1, len(entries) // 2)
+    basis = "ESPN's season player rating" if have_rank else \
+            "ownership %" if have_own else "season stats"
+    print(f"Injuries: sorting best to worst by {basis}")
+
+    def sort_key(e):
+        if have_rank:
+            return (e["rank"] is None, e["rank"] or 0, -zscore(e["pl"]), e["pl"].name)
+        if have_own:
+            return (e["own"] is None, -(e["own"] or 0), -zscore(e["pl"]), e["pl"].name)
+        return (-zscore(e["pl"]), e["pl"].name)
 
     def fmt_date(d):
         return f"{d:%a} {d.month}/{d.day}"
 
     def ret_text(e):
         exp = e["exp"]
-        if not exp:
-            return "No timetable"
-        days = (exp - today).days
-        when = "due back" if days <= 0 else f"in {days} day{'s' if days != 1 else ''}"
-        return f"{fmt_date(exp)} ({when})"
+        if exp:
+            days = (exp - today).days
+            when = "due back" if days <= 0 else f"in {days} day{'s' if days != 1 else ''}"
+            return f"{fmt_date(exp)} ({when})"
+        return e["hint"] or "No timetable"
 
     def avg_line(pl):
-        tot = (pl.stats.get(f"{YEAR}_total") or {})
-        avg, total = tot.get("avg") or {}, tot.get("total") or {}
+        avg = season_avg(pl)
+        total = (pl.stats.get(f"{YEAR}_total") or {}).get("total") or {}
         if not avg:
             return "No season stats yet."
         bits = []
@@ -458,11 +544,13 @@ def injury_section(league):
             f'<div>{html.escape(n["story"][:700])}</div></div>' for n in items
         ) or '<div class="sub">No recent news found.</div>'
         missed = "" if e["missed"] is None else f"<div><b>Games missed before return:</b> about {e['missed']}</div>"
+        rank = f'<div><b>ESPN season rank:</b> #{e["rank"]}</div>' if e["rank"] else ""
         warn = ('<div class="warn">In an active lineup slot (' + html.escape(e["slot"]) + ') on '
                 + html.escape(e["team"]) + '</div>') if in_lineup else ""
         return (f'<div class="panel">{warn}'
                 f'<div><b>Status:</b> {html.escape(STATUS_LABEL.get(e["st"], e["st"].title()))}</div>'
-                f'<div><b>Expected return:</b> {html.escape(ret_text(e))}</div>{missed}'
+                f'<div><b>Expected return:</b> {html.escape(ret_text(e))}'
+                f'{" <small>(from news)</small>" if e["hint"] else ""}</div>{missed}{rank}'
                 f'<div><b>Fantasy team:</b> {html.escape(e["team"])} ({html.escape(e["slot"] or "–")})</div>'
                 f'<div><b>Next games:</b> {html.escape(nxt)}</div>'
                 f'<div><b>Season averages:</b> {avg_line(pl)}</div>'
@@ -471,28 +559,34 @@ def injury_section(league):
     def table(group):
         if not group:
             return '<div class="sub">None right now.</div>'
-        group = sorted(group, key=lambda e: (e["exp"] is None, e["exp"] or today, e["pl"].name))
         body = ""
-        for e in group:
+        for e in sorted(group, key=sort_key):
             pl = e["pl"]
             lineup = e["slot"] not in ("", "BE", "IR")
-            fa = ' fa' if e.get("fa") else ''
+            fa = " fa" if e["fa"] else ""
+            team = f"<i>{html.escape(e['team'])}</i>" if e["fa"] else html.escape(e["team"])
+            slot = "<b class=warn>" + html.escape(e["slot"]) + "</b>" if lineup else \
+                html.escape(e["slot"] or ("FA" if e["fa"] else "–"))
+            ret = html.escape(ret_text(e))
+            if e["hint"]:
+                ret = f'<span class="hint">{ret}</span>'
             body += (f'<tr class="pl{fa}"><td class="name"><a class="plink">{html.escape(pl.name)}</a></td>'
-                     f'<td>{html.escape(pl.proTeam)}</td><td>{"<i>" + html.escape(e["team"]) + "</i>" if e.get("fa") else html.escape(e["team"])}</td>'
-                     f'<td>{"<b class=warn>" + html.escape(e["slot"]) + "</b>" if lineup else html.escape(e["slot"] or ("FA" if e.get("fa") else "–"))}</td>'
-                     f'<td>{html.escape(STATUS_LABEL.get(e["st"], e["st"].title()))}</td>'
-                     f'<td>{html.escape(ret_text(e))}</td></tr>'
-                     f'<tr class="det{fa}" hidden><td colspan="6">{panel(e)}</td></tr>')
-        return ('<div class="wrap"><table class="inj"><thead><tr><th>Player</th><th>NBA</th><th>Fantasy team</th>'
-                f'<th>Slot</th><th>Status</th><th>Expected return</th></tr></thead><tbody>{body}</tbody></table></div>')
+                     f'<td>{"#" + str(e["rank"]) if e["rank"] else "–"}</td>'
+                     f'<td>{html.escape(pl.proTeam)}</td><td>{team}</td><td>{slot}</td>'
+                     f'<td>{html.escape(STATUS_LABEL.get(e["st"], e["st"].title()))}</td><td>{ret}</td></tr>'
+                     f'<tr class="det{fa}" hidden><td colspan="7">{panel(e)}</td></tr>')
+        return ('<div class="wrap"><table class="inj"><thead><tr><th>Player</th><th>Rank</th><th>NBA</th>'
+                '<th>Fantasy team</th><th>Slot</th><th>Status</th><th>Expected return</th></tr></thead>'
+                f'<tbody>{body}</tbody></table></div>')
 
     outs = [e for e in entries if e["st"] in OUT_STATUSES]
     dtds = [e for e in entries if e["st"] not in OUT_STATUSES]
     return (
         f'<section id="injuries" hidden><h2>Injuries</h2>'
-        f'<div class="sub">Players on a team in this league. Click a name for injury news, games missed '
-        f'and season averages. Slots in <b class="warn">red</b> mean the player is in an active lineup spot. '
-        f'Sorted by expected return. Free agents are the {FA_POOL} most-owned available players.</div>'
+        f'<div class="sub">Sorted best to worst by {html.escape(basis)}. Click a name for injury news, games '
+        f'missed and season averages. A <b class="warn">red</b> slot means the player is in an active lineup '
+        f'spot. Italic "expected return" text is a timeline taken from ESPN news when ESPN has no date. '
+        f'Free agents are the {FA_POOL} most-owned available players.</div>'
         f'<label class="sub"><input type="checkbox" id="fa-toggle" checked> Show free agents</label>'
         f'<h3>Out ({len(outs)})</h3>{table(outs)}'
         f'<h3>Day-to-day / questionable ({len(dtds)})</h3>{table(dtds)}</section>')
@@ -771,7 +865,7 @@ sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 .inj tr.det td{{white-space:normal;background:var(--card)}}
 .panel{{display:grid;gap:4px;padding:6px 2px;font-size:13px}} .panel h4{{margin:8px 0 2px}}
 .nw{{padding:4px 0;border-top:1px solid var(--line)}} .warn{{color:#dc2626}}
-#injuries.nofa tr.fa{{display:none}}
+#injuries.nofa tr.fa{{display:none}} .hint{{font-style:italic;color:var(--mut)}} .att{{color:var(--mut);font-size:10px}}
 </style></head><body>
 <h1>8-Cat League</h1>
 <div class="sub">Updated {stamp}</div>
