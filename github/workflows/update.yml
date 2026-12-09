@@ -1,0 +1,40 @@
+name: Update fantasy site
+
+on:
+  schedule:
+    - cron: "*/15 20-23,0-5 * * *"   # every 15 min, 4pm-midnight Pacific
+    - cron: "0 6-19 * * *"     # hourly the rest of the day
+  workflow_dispatch:        # lets you run it manually
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python build_site.py
+        env:
+          LEAGUE_ID: ${{ vars.LEAGUE_ID }}
+          YEAR: ${{ vars.YEAR }}
+          ESPN_S2: ${{ secrets.ESPN_S2 }}
+          SWID: ${{ secrets.SWID }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
