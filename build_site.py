@@ -3,6 +3,7 @@ Overall tab + one tab per matchup week. In every table, each team is ranked
 1..N in each of the 8 categories (ties share the better rank); rank = points (1st = 1 point), lowest total wins."""
 import os
 import re
+import json
 import sys
 import html
 import datetime
@@ -14,6 +15,7 @@ try:
 except Exception:  # fall back to raw ids
     PRO_TEAM_MAP = {}
 ET = ZoneInfo("America/New_York")
+PRO_ID = {v: k for k, v in PRO_TEAM_MAP.items()}
 
 LEAGUE_ID = int(os.environ["LEAGUE_ID"])
 YEAR = int(os.environ.get("YEAR") or "2027")  # ESPN uses the season's END year (2026-27 = 2027)
@@ -116,6 +118,16 @@ def get_week(league, p):
     return rows
 
 
+_DAILY = {}
+
+
+def daily_boxes(league, d):
+    """Box scores for one scoring day, fetched once per run."""
+    if d not in _DAILY:
+        _DAILY[d] = league.box_scores(scoring_period=d, matchup_total=False)
+    return _DAILY[d]
+
+
 def live_week_totals(league, p, sp, rows):
     """ESPN's matchup totals can lag until a day is finalized. For a week still in progress,
     rebuild each team's totals by adding up every day's started players (bench/IR excluded),
@@ -125,7 +137,7 @@ def live_week_totals(league, p, sp, rows):
     tot = {}
     try:
         for d in days:
-            for b in league.box_scores(scoring_period=d, matchup_total=False):
+            for b in daily_boxes(league, d):
                 for team, lineup in ((b.home_team, getattr(b, "home_lineup", [])),
                                      (b.away_team, getattr(b, "away_lineup", []))):
                     if not hasattr(team, "team_name"):
@@ -192,7 +204,7 @@ def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team"):
             cells += (f'<td style="{grad(rk, n)}" data-v="{-rk}">{fmt(c, r["vals"][c])}{star}'
                       f'<sup>{num(rk)}</sup>{att_html}</td>')
         body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
-                 f'<td class="name">{html.escape(r["name"])}</td>{extra_cells(r)}{cells}'
+                 f'<td class="name">{name_html(r)}</td>{extra_cells(r)}{cells}'
                  f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td></tr>')
     return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>{name_head}</th>'
             f'{extra_head}{head}<th>Pts</th></tr></thead><tbody>{body}</tbody></table></div>')
@@ -233,10 +245,27 @@ def leader_cards(rows):
 
 # Minimum attempts (FGA, FTA) for a player to be ranked in FG% / FT%; adjust to taste.
 MIN_ATT = {"day": (5, 4), "week": (20, 8), "season": (100, 40)}
+# Minimum attempts per GAME PLAYED (FGA, FTA). A player's minimum is this times their games played
+# (week: games played this week; season: GP). MIN_ATT week/season is only a fallback if GP is unknown.
+PER_GAME_MIN = MIN_ATT["day"]
+CAT_KEYS = dict(CATS)
+PD = {}  # playerId -> pop-up HTML
 _debug_printed = False
 
 
-def make_player(name, team, d, scope):
+def did_play(d):
+    vals = [get_stat(d, k) or 0 for c, k in CATS if c not in PCT]
+    return any(vals) or (get_stat(d, ["FGA"]) or 0) > 0 or (get_stat(d, ["FTA"]) or 0) > 0
+
+
+def name_html(r):
+    n = html.escape(r["name"])
+    if r.get("pid") in PD:
+        return f'<span class="pn" data-pid="{r["pid"]}">{n}</span>'
+    return n
+
+
+def make_player(name, team, d, scope, pid=None, gp=None):
     """Turns one player's stat dict into a row, or None if they didn't play."""
     global _debug_printed
     if d and not _debug_printed:
@@ -249,10 +278,16 @@ def make_player(name, team, d, scope):
         vals["FG%"] = fgm / fga
     if vals["FT%"] is None and fta and ftm is not None:
         vals["FT%"] = ftm / fta
-    counting = [vals[c] or 0 for c, _ in CATS if c not in PCT]
-    if not (any(counting) or (fga or 0) > 0 or (fta or 0) > 0):
+    if not did_play(d):
         return None  # did not play
-    min_fga, min_fta = MIN_ATT[scope]
+    if scope == "day":
+        gp = 1
+    elif gp is None and scope == "season":
+        gp = get_stat(d, ["GP"])
+    if gp:
+        min_fga, min_fta = PER_GAME_MIN[0] * gp, PER_GAME_MIN[1] * gp
+    else:
+        min_fga, min_fta = MIN_ATT[scope]
     rv = dict(vals)
     att, unq = {}, set()
     for cat, made, tried, lo in (("FG%", fgm, fga, min_fga), ("FT%", ftm, fta, min_fta)):
@@ -264,10 +299,11 @@ def make_player(name, team, d, scope):
         if tried is not None and tried < lo and rv[cat] is not None:
             rv[cat] = rv[cat] - 10
             unq.add(cat)
-    return {"name": f"{name} ({team})", "vals": vals, "rank_vals": rv, "att": att, "unq": unq}
+    return {"name": f"{name} ({team})", "vals": vals, "rank_vals": rv, "att": att, "unq": unq,
+            "pid": pid, "gp": gp}
 
 
-def players_from_boxes(boxes, scope):
+def players_from_boxes(boxes, scope, gp_map=None):
     rows = []
     for b in boxes:
         for team, lineup in ((b.home_team, getattr(b, "home_lineup", [])),
@@ -275,7 +311,8 @@ def players_from_boxes(boxes, scope):
             if not hasattr(team, "team_abbrev"):
                 continue
             for pl in lineup:
-                r = make_player(pl.name, team.team_abbrev, pl.points_breakdown or {}, scope)
+                r = make_player(pl.name, team.team_abbrev, pl.points_breakdown or {}, scope,
+                                pid=pl.playerId, gp=(gp_map or {}).get(pl.playerId))
                 if r:
                     rows.append(r)
     return rows
@@ -286,7 +323,7 @@ def players_from_rosters(league):
     for t in league.teams:
         for pl in t.roster:
             d = (pl.stats.get(f"{YEAR}_total") or {}).get("total") or {}
-            r = make_player(pl.name, t.team_abbrev, d, "season")
+            r = make_player(pl.name, t.team_abbrev, d, "season", pid=pl.playerId)
             if r:
                 rows.append(r)
     return rows
@@ -298,7 +335,7 @@ def top5_cards(rows):
         pool = [r for r in rows if r["rank_vals"][c] is not None and c not in r.get("unq", ())]
         pool.sort(key=lambda r: -r["rank_vals"][c])
         items = "".join(
-            f'<li><span>{html.escape(r["name"])}</span><b>{fmt(c, r["vals"][c])}</b></li>'
+            f'<li><span>{name_html(r)}</span><b>{fmt(c, r["vals"][c])}</b></li>'
             for r in pool[:5])
         out += f'<div class="pcard"><div class="ph">{c}</div><ol>{items}</ol></div>'
     return out
@@ -315,9 +352,132 @@ def player_section(sid, title, sub, rows):
         f'<h3>Top 5 players overall</h3>'
         f'<div class="sub">All {len(rows)} players who played are ranked 1-{len(rows)} in each '
         f'category (same as the teams); ranks add up to points, lowest wins. '
-        f'FG%/FT% need a minimum number of attempts: players below it are marked * and ranked under everyone who '
-        f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage.</div>'
+        f'FG%/FT% need a minimum number of attempts ({PER_GAME_MIN[0]} FGA and {PER_GAME_MIN[1]} FTA for each game played): players below it are marked * and ranked under everyone who '
+        f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage. Click a player\'s name for full stats and this week\'s games.</div>'
         f'{grid_table(ranked[:5], name_head="Player")}</section>')
+
+
+def week_log(league, current, sp, days):
+    """playerId -> {day: stat dict} for every day of this week (up to today) that the player played."""
+    log = {}
+    for d in [x for x in days if x <= sp]:
+        try:
+            boxes = daily_boxes(league, d)
+        except Exception as e:
+            print(f"Week log: day {d} failed ({e})")
+            continue
+        for b in boxes:
+            for lineup in (getattr(b, "home_lineup", []), getattr(b, "away_lineup", [])):
+                for pl in lineup:
+                    bd = pl.points_breakdown or {}
+                    if did_play(bd):
+                        log.setdefault(pl.playerId, {})[d] = bd
+    return log
+
+
+def day_dates(league, days):
+    ps = getattr(league, "pro_schedule", None) or {}
+    dates, anchor = {}, None
+    for d in days:
+        ms = [g["date"] for byp in ps.values() for g in (byp or {}).get(str(d), []) or []]
+        if ms:
+            dates[d] = datetime.datetime.fromtimestamp(min(ms) / 1000, tz=ET).date()
+            anchor = anchor or (d, dates[d])
+    if anchor:
+        for d in days:
+            dates.setdefault(d, anchor[1] + datetime.timedelta(days=d - anchor[0]))
+    return dates
+
+
+def _cv(d, key, avg):
+    v = get_stat(d, ["3PM", "3PTM"] if key == "3PM" else [key])
+    if v is None:
+        return "–"
+    if key in PCT:
+        return fmt(key, v)
+    return f"{v:.1f}" if avg else f"{v:,.0f}"
+
+
+def _pair(d, mk, ak, avg):
+    m, a = get_stat(d, [mk]), get_stat(d, [ak])
+    if m is None or a is None:
+        return "–"
+    return f"{m:.1f}/{a:.1f}" if avg else f"{m:.0f}/{a:.0f}"
+
+
+def split_row(label, d, avg, gp):
+    cells = [str(int(gp)) if gp else "–", _cv(d, "MIN", avg)]
+    cells += [_cv(d, c, avg) for c in ("PTS", "REB", "AST", "STL", "BLK", "3PM")]
+    cells += [_pair(d, "FGM", "FGA", avg), _cv(d, "FG%", avg), _pair(d, "FTM", "FTA", avg),
+              _cv(d, "FT%", avg), _cv(d, "TO", avg)]
+    return f'<tr><td class="l">{label}</td>' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>"
+
+
+def day_line(bd):
+    parts = []
+    for c in ("PTS", "REB", "AST", "STL", "BLK", "3PM"):
+        v = get_stat(bd, CAT_KEYS[c])
+        if v is not None:
+            parts.append(f"{v:.0f} {c}")
+    for lab, mk, ak, pc in (("FG", "FGM", "FGA", "FG%"), ("FT", "FTM", "FTA", "FT%")):
+        pr = _pair(bd, mk, ak, False)
+        if pr != "–":
+            parts.append(f"{lab} {pr}")
+        elif get_stat(bd, [pc]) is not None:
+            parts.append(f"{pc} {fmt(pc, get_stat(bd, [pc]))}")
+    return " · ".join(parts)
+
+
+def player_detail(league, team, pl, log, days, dates, sp):
+    """Pop-up HTML: full stats splits plus this week's games (played and upcoming)."""
+    stats = getattr(pl, "stats", None) or {}
+    tid = PRO_ID.get(pl.proTeam)
+    sched = (getattr(league, "pro_schedule", None) or {}).get(tid, {})
+    played = log.get(pl.playerId, {})
+    rows = ""
+    for label, key, kind in (("Season avg", f"{YEAR}_total", "avg"), ("Season total", f"{YEAR}_total", "total"),
+                             ("Last 7", f"{YEAR}_last_7", "avg"), ("Last 15", f"{YEAR}_last_15", "avg"),
+                             ("Last 30", f"{YEAR}_last_30", "avg")):
+        sp_ = stats.get(key) or {}
+        d = sp_.get(kind)
+        if d:
+            rows += split_row(label, d, kind == "avg", get_stat(sp_.get("total") or {}, ["GP"]))
+    stats_tbl = ('<div class="wrap"><table><thead><tr><th class="l"></th><th>GP</th><th>MIN</th><th>PTS</th>'
+                 '<th>REB</th><th>AST</th><th>STL</th><th>BLK</th><th>3PM</th><th>FG</th><th>FG%</th><th>FT</th>'
+                 f'<th>FT%</th><th>TO</th></tr></thead><tbody>{rows}</tbody></table></div>') if rows else \
+        '<div class="sub">No season stats available.</div>'
+
+    wk, n_pl, n_up = "", 0, 0
+    for d in days:
+        g = (sched.get(str(d)) or [None])[0]
+        dt = dates.get(d)
+        lab = f"{dt:%a} {dt.month}/{dt.day}" if dt else f"Day {d}"
+        if g:
+            home = g["homeProTeamId"] == tid
+            opp = f"{'vs' if home else '@'} {pro_name(g['awayProTeamId'] if home else g['homeProTeamId'])}"
+        else:
+            opp = "–"
+        if d in played:
+            cls, txt, n_pl = "played", day_line(played[d]), n_pl + 1
+        elif g and d >= sp:
+            cls, txt, n_up = "upc", ("Today (no stats yet)" if d == sp else "Upcoming"), n_up + 1
+        elif g:
+            cls, txt = "dnp", "Did not play"
+        else:
+            cls, txt = "off", "No game"
+        wk += f'<tr class="{cls}"><td class="l">{lab}</td><td class="l">{opp}</td><td class="l">{txt}</td></tr>'
+
+    status = str(getattr(pl, "injuryStatus", "") or "").upper()
+    inj = (f' · <b class="warn">{status.replace("_", " ").title()}</b>'
+           if status not in ("", "ACTIVE", "NONE") else "")
+    return (
+        f'<div class="pd"><h3 style="margin-top:0">{html.escape(pl.name)}</h3>'
+        f'<div class="sub">{getattr(pl, "position", "")} · {pl.proTeam} · {html.escape(team.team_name)} '
+        f'({getattr(pl, "lineupSlot", "") or "n/a"}){inj}</div>'
+        f'<h4>Stats</h4>{stats_tbl}'
+        f'<h4>This week: {n_pl} played, {n_up} to go</h4>'
+        f'<div class="wrap"><table><thead><tr><th class="l">Day</th><th class="l">Opponent</th>'
+        f'<th class="l">Result</th></tr></thead><tbody>{wk}</tbody></table></div></div>')
 
 
 def pro_name(tid):
@@ -739,12 +899,25 @@ def main():
 
     # ---- player leaders: today, yesterday, this week, season ----
     sp = int(getattr(league, "scoringPeriodId", 0) or 0)
+    gp_map = {}
+    PD.clear()
+    try:
+        days = week_days(league, current, sp)
+        log = week_log(league, current, sp, days)
+        gp_map = {pid: len(v) for pid, v in log.items()}
+        dates = day_dates(league, days)
+        for t in league.teams:
+            for pl in t.roster:
+                PD[pl.playerId] = player_detail(league, t, pl, log, days, dates, sp)
+        print(f"Player pop-ups built for {len(PD)} players")
+    except Exception as e:
+        print(f"Player pop-ups: could not build ({e})")
     ptabs = []  # (sid, button label, title, subtitle, rows)
     for sid, label, d in (("ptoday", "Players: Today", sp), ("pyesterday", "Yesterday", sp - 1)):
         if d < 1:
             continue
         try:
-            rows = players_from_boxes(league.box_scores(scoring_period=d, matchup_total=False), "day")
+            rows = players_from_boxes(daily_boxes(league, d), "day")
         except Exception as e:
             print(f"{label}: could not load ({e})")
             continue
@@ -752,7 +925,7 @@ def main():
         ptabs.append((sid, label, f"Player leaders: {label.replace('Players: ', '')}{suffix}",
                       "Stats from this one day only.", rows))
     try:
-        rows = players_from_boxes(league.box_scores(matchup_period=current), "week")
+        rows = players_from_boxes(league.box_scores(matchup_period=current), "week", gp_map)
         ptabs.append(("pweek", "Week", f"Player leaders: Week {current} (so far)",
                       "Stats for this matchup week.", rows))
     except Exception as e:
@@ -828,6 +1001,7 @@ def main():
         f'<div class="sub">"Needs work" lists each team\'s weakest category (its rank in brackets).</div>'
         f'{rank_table(teams)}</section>')
 
+    pd_json = json.dumps(PD).replace("</", "<\\/")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -866,13 +1040,23 @@ sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 .panel{{display:grid;gap:4px;padding:6px 2px;font-size:13px}} .panel h4{{margin:8px 0 2px}}
 .nw{{padding:4px 0;border-top:1px solid var(--line)}} .warn{{color:#dc2626}}
 #injuries.nofa tr.fa{{display:none}} .hint{{font-style:italic;color:var(--mut)}} .att{{color:var(--mut);font-size:10px}}
+#pm{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:24px 8px;overflow:auto}}
+#pm[hidden]{{display:none}}
+.pmbox{{background:var(--bg);color:var(--fg);border-radius:10px;padding:16px;max-width:900px;width:100%;position:relative}}
+.pmx{{position:absolute;top:6px;right:12px;border:0;background:none;color:var(--fg);font-size:26px;cursor:pointer}}
+.pn{{cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}}
+.pd h4{{margin:14px 0 6px}} .pd table td,.pd table th{{text-align:right}} .pd td.l,.pd th.l{{text-align:left}}
+.pd tr.played{{background:hsl(120 50% 45% / .25)}} .pd tr.upc{{background:hsl(210 70% 50% / .25)}}
+.pd tr.dnp{{background:hsl(0 60% 50% / .2)}} .pd tr.off{{color:var(--mut)}}
 </style></head><body>
 <h1>8-Cat League</h1>
 <div class="sub">Updated {stamp}</div>
 <div class="nav">{buttons}</div>
 {overall}
 {sections}
+<div id="pm" hidden><div class="pmbox"><button class="pmx" aria-label="Close">&times;</button><div id="pmb"></div></div></div>
 <script>
+const PD={pd_json};
 const show=id=>{{
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==id);
  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));
@@ -880,6 +1064,13 @@ const show=id=>{{
 }};
 document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>show(b.dataset.t)));
 const h=location.hash.slice(1); if(h&&document.getElementById(h)) show(h);
+const pm=document.getElementById('pm'),pmb=document.getElementById('pmb');
+document.addEventListener('click',e=>{{
+ const n=e.target.closest('.pn');
+ if(n){{pmb.innerHTML=PD[n.dataset.pid]||'<p>No details available.</p>';pm.hidden=false;return;}}
+ if(e.target===pm||e.target.closest('.pmx'))pm.hidden=true;
+}});
+document.addEventListener('keydown',e=>{{if(e.key==='Escape')pm.hidden=true;}});
 const fat=document.getElementById('fa-toggle');
 if(fat) fat.addEventListener('change',()=>document.getElementById('injuries').classList.toggle('nofa',!fat.checked));
 document.querySelectorAll('tr.pl').forEach(r=>r.addEventListener('click',()=>{{
