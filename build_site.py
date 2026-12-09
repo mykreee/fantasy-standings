@@ -1,5 +1,6 @@
-"""Pulls ESPN fantasy basketball data and builds site/index.html:
-an Overall tab plus one tab per matchup week (8-cat head-to-head)."""
+"""Pulls ESPN fantasy basketball data and builds site/index.html.
+Overall tab + one tab per matchup week. In every table, each team is ranked
+1..N in each of the 8 categories; rank = points (1st = 1 point), lowest total wins."""
 import os
 import sys
 import html
@@ -49,12 +50,38 @@ def fmt(cat, v):
     return f"{v:,.0f}"
 
 
+def num(x):
+    return f"{x:g}"
+
+
 def rec(w, l, t):
     return f"{w}-{l}" + (f"-{t}" if t else "")
 
 
+def grad(rk, n):
+    """Green (best) -> red (worst) background for a rank."""
+    t = (rk - 1) / (n - 1) if n > 1 else 0
+    return f"background:hsl({120 * (1 - t):.0f} 65% 50% / .45)"
+
+
+def rank_rows(rows):
+    """Adds r['ranks'] (per cat, 1 = best, ties share the average rank) and r['pts'];
+    sorts rows by points ascending (lowest = best)."""
+    for c, _ in CATS:
+        vals = [r["vals"][c] if r["vals"][c] is not None else float("-inf") for r in rows]
+        for r, v in zip(rows, vals):
+            greater = sum(1 for x in vals if x > v)
+            equal = sum(1 for x in vals if x == v)
+            r.setdefault("ranks", {})[c] = greater + (equal + 1) / 2
+    for r in rows:
+        r["pts"] = sum(r["ranks"].values())
+    rows.sort(key=lambda r: (r["pts"], -r.get("w", 0)))
+    for r in rows:  # place: tied points share a place
+        r["place"] = 1 + sum(1 for o in rows if o["pts"] < r["pts"])
+
+
 def get_week(league, p):
-    """Returns a list of per-team rows for matchup period p, or None."""
+    """Returns per-team rows for matchup period p, or None."""
     try:
         boxes = league.box_scores(matchup_period=p)
     except Exception as e:
@@ -65,57 +92,81 @@ def get_week(league, p):
         home, away = b.home_team, b.away_team
         if not hasattr(home, "team_name") or not hasattr(away, "team_name"):
             continue  # bye week
-        for me, opp, stats in ((home, away, b.home_stats), (away, home, b.away_stats)):
+        for me, stats in ((home, b.home_stats), (away, b.away_stats)):
             stats = stats or {}
-            vals = {c: get_stat(stats, k) for c, k in CATS}
             res = {c: get_result(stats, k) for c, k in CATS}
             rows.append({
-                "name": me.team_name, "opp": opp.team_name, "vals": vals, "res": res,
+                "name": me.team_name,
+                "vals": {c: get_stat(stats, k) for c, k in CATS},
                 "w": sum(1 for r in res.values() if r == "WIN"),
                 "l": sum(1 for r in res.values() if r == "LOSS"),
                 "t": sum(1 for r in res.values() if r == "TIE"),
             })
     if not rows or all(v is None for r in rows for v in r["vals"].values()):
         return None
-    rows.sort(key=lambda r: (-(r["w"] - r["l"]), -r["w"]))
     return rows
 
 
-def week_table(rows):
+def grid_table(rows, extra_head="", extra_cells=lambda r: ""):
+    """Category-rank grid. rows must already be ranked/sorted."""
+    n = len(rows)
     head = "".join(f"<th>{c}</th>" for c, _ in CATS)
     body = ""
     for r in rows:
         cells = ""
         for c, _ in CATS:
-            cls = {"WIN": "win", "LOSS": "loss", "TIE": "tie"}.get(r["res"][c], "")
-            cells += f'<td class="{cls}" data-v="{r["vals"][c] or 0}">{fmt(c, r["vals"][c])}</td>'
-        body += (f'<tr><td class="name">{html.escape(r["name"])}</td>'
-                 f'<td class="name">{html.escape(r["opp"])}</td>'
-                 f'<td data-v="{r["w"] - r["l"]}"><b>{rec(r["w"], r["l"], r["t"])}</b></td>{cells}</tr>')
-    return (f'<div class="wrap"><table class="sortable"><thead><tr><th>Team</th><th>Opponent</th>'
-            f'<th>Cats</th>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+            rk = r["ranks"][c]
+            cells += (f'<td style="{grad(rk, n)}" data-v="{-rk}">{fmt(c, r["vals"][c])}'
+                      f'<sup>{num(rk)}</sup></td>')
+        body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
+                 f'<td class="name">{html.escape(r["name"])}</td>{extra_cells(r)}{cells}'
+                 f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td></tr>')
+    return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
+            f'{extra_head}{head}<th>Pts</th></tr></thead><tbody>{body}</tbody></table></div>')
 
 
 def main():
     league = League(league_id=LEAGUE_ID, year=YEAR, espn_s2=ESPN_S2, swid=SWID)
-    current = (getattr(league, "currentMatchupPeriod", None)
-               or getattr(league, "current_week", None) or 1)
+    current = int(getattr(league, "currentMatchupPeriod", None)
+                  or getattr(league, "current_week", None) or 1)
 
     # ---- weekly data ----
     weeks = {}
-    for p in range(1, int(current) + 1):
+    for p in range(1, current + 1):
         data = get_week(league, p)
         if data:
             weeks[p] = data
 
-    # cumulative category record per team
-    cum = {}
-    for rows in weeks.values():
+    cum = {}        # team -> [weekly points, weeks counted, cat W, L, T]
+    sections = ""
+    buttons = '<button data-t="overall" class="on">Overall</button>'
+    for p, rows in sorted(weeks.items()):
+        decided = all(r["w"] + r["l"] + r["t"] == len(CATS) for r in rows)
+        live = (p == current) and not decided
+        rank_rows(rows)
+        if not live:
+            for r in rows:
+                c = cum.setdefault(r["name"], [0, 0, 0, 0, 0])
+                c[0] += r["pts"]; c[1] += 1; c[2] += r["w"]; c[3] += r["l"]; c[4] += r["t"]
+        body = ""
         for r in rows:
-            c = cum.setdefault(r["name"], [0, 0, 0])
-            c[0] += r["w"]; c[1] += r["l"]; c[2] += r["t"]
+            body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
+                     f'<td class="name">{html.escape(r["name"])}</td>'
+                     f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td>'
+                     f'<td data-v="{r["w"] - r["l"]}">{rec(r["w"], r["l"], r["t"])}</td></tr>')
+        board = (f'<div class="wrap narrow"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
+                 f'<th>Points</th><th>Matchup cats</th></tr></thead><tbody>{body}</tbody></table></div>')
+        tag = " (live, provisional)" if live else ""
+        buttons += f'<button data-t="week{p}">Wk {p}</button>'
+        sections += (
+            f'<section id="week{p}" hidden><h2>Week {p}{tag}</h2>'
+            f'<div class="sub">Each team is ranked 1-{len(rows)} in every category (1 = best). '
+            f'Your rank is your points, so lowest total wins. Ties share the average rank. '
+            f'Small number = rank in that category.</div>'
+            f'{grid_table(rows)}'
+            f'<h3>Week {p} rankings</h3>{board}</section>')
 
-    # ---- overall (season totals) ----
+    # ---- overall: cumulative weekly points + season totals ----
     teams = []
     for t in league.teams:
         stats = getattr(t, "stats", None) or {}
@@ -127,35 +178,19 @@ def main():
         first = getattr(league.teams[0], "stats", None) or {}
         print("No season stats found. Stat keys on first team:", sorted(first.keys()))
         sys.exit(1)
+    rank_rows(teams)
 
-    n = len(teams)
-    for c, _ in CATS:
-        for r in teams:
-            mine = r["vals"][c] if r["vals"][c] is not None else float("-inf")
-            better = sum(1 for o in teams
-                         if (o["vals"][c] if o["vals"][c] is not None else float("-inf")) > mine)
-            r.setdefault("ranks", {})[c] = better + 1
-    for r in teams:
-        r["score"] = sum(n - rk + 1 for rk in r["ranks"].values())
-        r["cat"] = cum.get(r["name"], [0, 0, 0])
-    teams.sort(key=lambda r: (-r["score"], -r["w"]))
-
-    head = "".join(f"<th>{c}</th>" for c, _ in CATS)
-    body = ""
-    for i, r in enumerate(teams, 1):
-        cells = ""
-        for c, _ in CATS:
-            rk = r["ranks"][c]
-            cls = "win" if rk == 1 else ""
-            cells += f'<td class="{cls}" data-v="{r["vals"][c] or 0}">{fmt(c, r["vals"][c])}<sup>{rk}</sup></td>'
-        cw, cl, ct = r["cat"]
-        body += (f'<tr><td>{i}</td><td class="name">{html.escape(r["name"])}</td>'
-                 f'<td data-v="{r["w"]}">{rec(r["w"], r["l"], r["t"])}</td>'
-                 f'<td data-v="{cw - cl}">{rec(cw, cl, ct)}</td>{cells}'
-                 f'<td data-v="{r["score"]}"><b>{r["score"]}</b></td></tr>')
-    overall = (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
-               f'<th>Matchups</th><th>Cat W-L-T</th>{head}<th>Score</th></tr></thead>'
-               f'<tbody>{body}</tbody></table></div>')
+    lb = sorted(cum.items(), key=lambda kv: (kv[1][0], -kv[1][2]))
+    lb_body = ""
+    for name, (pts, wk, cw, cl, ct) in lb:
+        place = 1 + sum(1 for _, v in lb if v[0] < pts)
+        lb_body += (f'<tr><td data-v="{-place}">{place}</td><td class="name">{html.escape(name)}</td>'
+                    f'<td data-v="{-pts}"><b>{num(pts)}</b></td><td data-v="{wk}">{wk}</td>'
+                    f'<td data-v="{cw - cl}">{rec(cw, cl, ct)}</td></tr>')
+    lb_html = (f'<div class="wrap narrow"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
+               f'<th>Total pts</th><th>Weeks</th><th>H2H cats</th></tr></thead>'
+               f'<tbody>{lb_body}</tbody></table></div>') if lb else \
+        '<div class="sub">No completed weeks yet.</div>'
 
     leaders = ""
     for c, _ in CATS:
@@ -163,18 +198,17 @@ def main():
         leaders += (f'<div class="card"><span>{c}</span><b>{html.escape(best["name"])}</b>'
                     f'<small>{fmt(c, best["vals"][c])}</small></div>')
 
-    # ---- assemble page ----
-    buttons = '<button data-t="overall" class="on">Overall</button>'
-    sections = (f'<section id="overall"><div class="sub">Season totals. Score = category-rank points '
-                f'(best in a cat earns {n}, worst earns 1). Small number = rank in that cat. '
-                f'Cat W-L-T = total category record across all weeks.</div>'
-                f'<div class="leaders">{leaders}</div>{overall}</section>')
-    for p, rows in sorted(weeks.items()):
-        live = " (live)" if p == int(current) else ""
-        buttons += f'<button data-t="week{p}">Wk {p}</button>'
-        sections += (f'<section id="week{p}" hidden><h2>Week {p}{live}</h2>'
-                     f'<div class="sub">Green = won the category, red = lost, grey = tie. '
-                     f'Sorted by category record.</div>{week_table(rows)}</section>')
+    def season_cells(r):
+        return f'<td data-v="{r["w"]}">{rec(r["w"], r["l"], r["t"])}</td>'
+
+    overall = (
+        f'<section id="overall"><h2>Season leaderboard</h2>'
+        f'<div class="sub">Total of each completed week\'s points (lowest wins). '
+        f'The live week is not counted until it is final.</div>{lb_html}'
+        f'<h3>Category leaders</h3><div class="leaders">{leaders}</div>'
+        f'<h3>Season totals</h3>'
+        f'<div class="sub">Teams ranked 1-{len(teams)} on full-season category totals. Lowest points is best.</div>'
+        f'{grid_table(teams, "<th>W-L</th>", season_cells)}</section>')
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
     page = f"""<!DOCTYPE html>
@@ -182,26 +216,27 @@ def main():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>8-Cat League</title>
 <style>
-:root{{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#ddd;--card:#f5f5f5;--win:#d9f2d9;--loss:#f8dcdc;--tie:#e8e8e8;--on:#1a1a1a;--onfg:#fff}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#16181c;--fg:#eee;--mut:#999;--line:#333;--card:#22252b;--win:#1f4a2a;--loss:#552a2a;--tie:#34373d;--on:#eee;--onfg:#16181c}}}}
+:root{{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#ddd;--card:#f5f5f5;--on:#1a1a1a;--onfg:#fff}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#16181c;--fg:#eee;--mut:#999;--line:#333;--card:#22252b;--on:#eee;--onfg:#16181c}}}}
 body{{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:auto;padding:16px;max-width:1100px}}
-h1{{margin:0 0 4px}} h2{{margin:8px 0}} .sub{{color:var(--mut);margin:4px 0 12px;font-size:14px}}
+h1{{margin:0 0 4px}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(--mut);margin:4px 0 12px;font-size:14px}}
 .nav{{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}}
 .nav button{{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:6px 10px;cursor:pointer}}
 .nav button.on{{background:var(--on);color:var(--onfg)}}
-.leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:16px}}
+.leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:8px}}
 .card{{background:var(--card);border-radius:8px;padding:8px;display:flex;flex-direction:column}}
 .card span{{color:var(--mut);font-size:12px}} .card small{{color:var(--mut)}}
-.wrap{{overflow-x:auto}} table{{border-collapse:collapse;width:100%;font-size:14px}}
+.wrap{{overflow-x:auto}} .narrow{{max-width:520px}}
+table{{border-collapse:collapse;width:100%;font-size:14px}}
 th,td{{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}}
 th{{cursor:pointer;position:sticky;top:0;background:var(--bg)}}
-td.name,th:first-child,th:nth-child(2){{text-align:left}}
-td.win{{background:var(--win)}} td.loss{{background:var(--loss)}} td.tie{{background:var(--tie)}}
+td.name,th:nth-child(2){{text-align:left}}
 sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 </style></head><body>
 <h1>8-Cat League</h1>
 <div class="sub">Updated {stamp}</div>
 <div class="nav">{buttons}</div>
+{overall}
 {sections}
 <script>
 const show=id=>{{
@@ -224,7 +259,7 @@ document.querySelectorAll('table.sortable').forEach(tbl=>{{
     out = Path("site")
     out.mkdir(exist_ok=True)
     (out / "index.html").write_text(page, encoding="utf-8")
-    print(f"Built site/index.html: {n} teams, {len(weeks)} weeks")
+    print(f"Built site/index.html: {len(teams)} teams, {len(weeks)} weeks")
 
 
 if __name__ == "__main__":
