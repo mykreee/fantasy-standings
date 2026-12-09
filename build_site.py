@@ -6,7 +6,13 @@ import sys
 import html
 import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from espn_api.basketball import League
+try:
+    from espn_api.basketball.constant import PRO_TEAM_MAP
+except Exception:  # fall back to raw ids
+    PRO_TEAM_MAP = {}
+ET = ZoneInfo("America/New_York")
 
 LEAGUE_ID = int(os.environ["LEAGUE_ID"])
 YEAR = int(os.environ.get("YEAR", "2027"))  # ESPN uses the season's END year (2026-27 = 2027)
@@ -239,6 +245,108 @@ def player_section(sid, title, sub, rows):
         f'{grid_table(ranked[:5], name_head="Player")}</section>')
 
 
+def pro_name(tid):
+    return PRO_TEAM_MAP.get(tid, str(tid))
+
+
+def schedule_section(league, current, sp):
+    """One tab: fantasy matchups, NBA game calendar, games-per-team and back-to-back tables."""
+    ps = getattr(league, "pro_schedule", None) or {}
+    ids = (getattr(league, "matchup_ids", None) or {}).get(current)
+    days = sorted(int(x) for x in ids) if ids else list(range(sp, sp + 7))
+
+    games = {d: {} for d in days}  # day -> {(away, home): tip-off ms}
+    for tid, by_period in ps.items():
+        for d in days:
+            for g in (by_period or {}).get(str(d), []) or []:
+                games[d][(g["awayProTeamId"], g["homeProTeamId"])] = g["date"]
+
+    # calendar date for each scoring period (anchored on any day that has games)
+    dates, anchor = {}, None
+    for d in days:
+        if games[d]:
+            ms = min(games[d].values())
+            dates[d] = datetime.datetime.fromtimestamp(ms / 1000, tz=ET).date()
+            anchor = anchor or (d, dates[d])
+    for d in days:
+        if d not in dates and anchor:
+            dates[d] = anchor[1] + datetime.timedelta(days=d - anchor[0])
+
+    def day_label(d):
+        dt = dates.get(d)
+        return f"{dt:%a} {dt.month}/{dt.day}" if dt else f"Day {d}"
+
+    # --- calendar ---
+    cal = ""
+    for d in days:
+        items = sorted(games[d].items(), key=lambda kv: kv[1])
+        rows = "".join(f'<div class="g">{pro_name(a)} @ {pro_name(h)}</div>' for (a, h), _ in items) \
+            or '<div class="g" style="color:var(--mut)">No games</div>'
+        cls = "day today" if d == sp else "day"
+        cal += f'<div class="{cls}"><div class="dh">{day_label(d)} <small>({len(items)})</small></div>{rows}</div>'
+
+    # --- games per NBA team + back-to-backs ---
+    team_days = {}
+    for d in days:
+        for (a, h) in games[d]:
+            team_days.setdefault(a, set()).add(d)
+            team_days.setdefault(h, set()).add(d)
+    counts = {t: len(v) for t, v in team_days.items()}
+    order = sorted(counts, key=lambda t: (-counts[t], pro_name(t)))
+    n = len(order)
+    body = ""
+    for t in order:
+        rk = 1 + sum(1 for o in counts.values() if o > counts[t])
+        play = ", ".join(f"{dates[d]:%a}" if d in dates else str(d) for d in sorted(team_days[t]))
+        body += (f'<tr><td class="name">{pro_name(t)}</td>'
+                 f'<td style="{grad(rk, n)}" data-v="{counts[t]}"><b>{counts[t]}</b></td>'
+                 f'<td class="name">{play}</td></tr>')
+    games_tbl = ('<div class="wrap narrow"><table class="sortable"><thead><tr><th>Team</th><th>Games</th>'
+                 f'<th>Days</th></tr></thead><tbody>{body}</tbody></table></div>')
+
+    b2b = {}
+    for t, ds in team_days.items():
+        pairs = [(d, d + 1) for d in sorted(ds) if d + 1 in ds]
+        if pairs:
+            b2b[t] = pairs
+    body = ""
+    for t in sorted(b2b, key=lambda t: (-len(b2b[t]), pro_name(t))):
+        nights = ", ".join(
+            f"{dates[a]:%a}-{dates[b]:%a}" if a in dates and b in dates else f"{a}-{b}"
+            for a, b in b2b[t])
+        body += (f'<tr><td class="name">{pro_name(t)}</td><td data-v="{len(b2b[t])}"><b>{len(b2b[t])}</b></td>'
+                 f'<td class="name">{nights}</td></tr>')
+    b2b_tbl = ('<div class="wrap narrow"><table class="sortable"><thead><tr><th>Team</th><th>Back-to-backs</th>'
+               f'<th>Nights</th></tr></thead><tbody>{body}</tbody></table></div>') if body else \
+        '<div class="sub">No back-to-backs this week.</div>'
+
+    # --- fantasy matchups ---
+    fm = ""
+    try:
+        for b in league.box_scores(matchup_period=current):
+            h, a = b.home_team, b.away_team
+            if not hasattr(h, "team_name") or not hasattr(a, "team_name"):
+                continue
+            hs = rec(getattr(b, "home_wins", 0), getattr(b, "home_losses", 0), getattr(b, "home_ties", 0))
+            as_ = rec(getattr(b, "away_wins", 0), getattr(b, "away_losses", 0), getattr(b, "away_ties", 0))
+            fm += (f'<tr><td class="name">{html.escape(h.team_name)}</td><td>{hs}</td><td>vs</td>'
+                   f'<td>{as_}</td><td class="name">{html.escape(a.team_name)}</td></tr>')
+    except Exception as e:
+        print(f"Schedule: could not load fantasy matchups ({e})")
+    fm_html = (f'<h3>Fantasy matchups</h3><div class="wrap narrow"><table><tbody>{fm}</tbody></table></div>'
+               if fm else "")
+
+    total = sum(len(games[d]) for d in days)
+    return (
+        f'<section id="schedule" hidden><h2>Week {current} schedule</h2>'
+        f'<div class="sub">{total} NBA games over {len(days)} days (times are Eastern). '
+        f'Today is outlined.</div>{fm_html}'
+        f'<h3>NBA game calendar</h3><div class="wrap"><div class="cal">{cal}</div></div>'
+        f'<h3>Games this week</h3><div class="sub">Teams with the most games are green.</div>{games_tbl}'
+        f'<h3>Back-to-backs</h3><div class="sub">Teams playing two nights in a row inside this week '
+        f'(a back-to-back that starts the day before the week is not counted).</div>{b2b_tbl}</section>')
+
+
 def main():
     league = League(league_id=LEAGUE_ID, year=YEAR, espn_s2=ESPN_S2, swid=SWID)
     current = int(getattr(league, "currentMatchupPeriod", None)
@@ -316,8 +424,14 @@ def main():
         if sec:
             player_buttons += f'<button data-t="{sid}">{label}</button>'
             player_sections += sec
-    buttons = buttons.replace("Overall</button>", "Overall</button>" + player_buttons, 1)
-    sections = player_sections + sections
+    sched_section, sched_button = "", ""
+    try:
+        sched_section = schedule_section(league, current, sp)
+        sched_button = '<button data-t="schedule">Schedule</button>'
+    except Exception as e:
+        print(f"Schedule: could not build ({e})")
+    buttons = buttons.replace("Overall</button>", "Overall</button>" + sched_button + player_buttons, 1)
+    sections = sched_section + player_sections + sections
 
     # ---- overall: cumulative weekly points + season totals ----
     teams = []
@@ -389,6 +503,10 @@ td.rk{{text-align:center;font-weight:600}}
 .pcard ol{{margin:0;padding-left:20px;font-size:13px}} .pcard li{{padding:2px 0}}
 .pcard li span{{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}}
 .pcard li b{{float:right}}
+.cal{{display:grid;grid-template-columns:repeat(7,minmax(110px,1fr));gap:6px;min-width:780px}}
+.day{{background:var(--card);border-radius:8px;padding:6px;font-size:12px}}
+.day.today{{outline:2px solid #3b82f6}} .dh{{font-weight:700;margin-bottom:4px}}
+.dh small{{color:var(--mut);font-weight:400}} .g{{padding:1px 0;white-space:nowrap}}
 sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 </style></head><body>
 <h1>8-Cat League</h1>
