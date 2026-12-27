@@ -4,6 +4,7 @@ Overall tab + one tab per matchup week. In every table, each team is ranked
 import os
 import re
 import json
+import urllib.parse
 import sys
 import html
 import datetime
@@ -521,6 +522,22 @@ STATUS_LABEL = {"OUT": "Out", "DAY_TO_DAY": "Day-to-day", "SUSPENSION": "Suspend
 MAX_NEWS_LOOKUPS = 60
 FA_POOL = 300  # how many of the most-owned free agents/waiver players to check for injuries
 FA_LABEL = "Free agent"
+APP_NAME = "Eight Lives"
+LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">'
+    '<defs><clipPath id="ball"><circle cx="100" cy="112" r="78"/></clipPath></defs>'
+    '<polygon points="40,78 50,16 98,46" fill="#F28C28" stroke="#1B1B1F" stroke-width="7" stroke-linejoin="round"/>'
+    '<polygon points="160,78 150,16 102,46" fill="#F28C28" stroke="#1B1B1F" stroke-width="7" stroke-linejoin="round"/>'
+    '<polygon points="54,62 58,34 80,48" fill="#FFC9A0"/><polygon points="146,62 142,34 120,48" fill="#FFC9A0"/>'
+    '<circle cx="100" cy="112" r="78" fill="#F28C28"/>'
+    '<g clip-path="url(#ball)" fill="none" stroke="#1B1B1F" stroke-width="5" stroke-linecap="round" opacity=".55">'
+    '<path d="M38 52 C74 92 74 134 38 176"/><path d="M162 52 C126 92 126 134 162 176"/></g>'
+    '<circle cx="100" cy="112" r="78" fill="none" stroke="#1B1B1F" stroke-width="7"/>'
+    '<g fill="none" stroke-linecap="round">'
+    '<circle cx="100" cy="92" r="16" stroke="#1B1B1F" stroke-width="16"/><circle cx="100" cy="132" r="20" stroke="#1B1B1F" stroke-width="16"/>'
+    '<circle cx="100" cy="92" r="16" stroke="#FFF4E0" stroke-width="8"/><circle cx="100" cy="132" r="20" stroke="#FFF4E0" stroke-width="8"/></g>'
+    '</svg>'
+)
 FA_TEAM = type("FATeam", (), {"team_name": FA_LABEL})  # stand-in "team" for free agents
 _FA = {}
 
@@ -1227,18 +1244,21 @@ def main():
         f'<div class="sub">"Needs work" lists each team\'s weakest category (its rank in brackets).</div>'
         f'{rank_table(teams)}</section>')
 
+    favicon = urllib.parse.quote(LOGO_SVG, safe="")
     pd_json = json.dumps(PD).replace("</", "<\\/")
     cmp_json = json.dumps(cmp_data, separators=(",", ":")).replace("</", "<\\/")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>8-Cat League</title>
+<title>{APP_NAME}</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{favicon}">
 <style>
 :root{{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#ddd;--card:#f5f5f5;--on:#1a1a1a;--onfg:#fff}}
 @media(prefers-color-scheme:dark){{:root{{--bg:#16181c;--fg:#eee;--mut:#999;--line:#333;--card:#22252b;--on:#eee;--onfg:#16181c}}}}
 body{{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:auto;padding:16px;max-width:1100px}}
-h1{{margin:0 0 4px}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(--mut);margin:4px 0 12px;font-size:14px}}
+h1{{margin:0 0 2px;line-height:1.1}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:4px}} .logo svg{{width:56px;height:56px;display:block}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(--mut);margin:4px 0 12px;font-size:14px}}
 .nav{{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}}
 .nav button{{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:6px 10px;cursor:pointer}}
 .nav button.on{{background:var(--on);color:var(--onfg)}}
@@ -1285,8 +1305,8 @@ sup{{color:var(--mut);margin-left:2px;font-size:10px}}
 .pd tr.played{{background:hsl(120 50% 45% / .25)}} .pd tr.upc{{background:hsl(210 70% 50% / .25)}}
 .pd tr.dnp{{background:hsl(0 60% 50% / .2)}} .pd tr.off{{color:var(--mut)}}
 </style></head><body>
-<h1>8-Cat League</h1>
-<div class="sub">Updated {stamp}</div>
+<div class="brand"><span class="logo">{LOGO_SVG}</span><div><h1>{APP_NAME}</h1>
+<div class="sub" style="margin:0">8-category league &middot; Updated {stamp}</div></div></div>
 <div class="nav">{buttons}</div>
 {overall}
 {sections}
