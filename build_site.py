@@ -794,33 +794,67 @@ def injury_section(league):
         f'<h3>Day-to-day / questionable ({len(dtds)})</h3>{table(dtds)}</section>')
 
 
-def schedule_section(league, current, sp):
-    """One tab: fantasy matchups, NBA game calendar, games-per-team and back-to-back tables."""
-    ps = getattr(league, "pro_schedule", None) or {}
-    days = week_days(league, current, sp)
+MAX_SCHED_WEEKS = 12  # how many weeks (this week + upcoming) the Schedule tab lets you page through
 
-    games = {d: {} for d in days}  # day -> {(away, home): tip-off ms}
+
+def days_for_week(league, w, current, sp):
+    """Scoring days of matchup week w (this week or a later one)."""
+    if w == current:
+        return week_days(league, current, sp)
+    mp = getattr(getattr(league, "settings", None), "matchup_periods", None) or {}
+    full = mp.get(str(w)) or mp.get(w)
+    try:
+        full = sorted(int(x) for x in full) if full else []
+    except (TypeError, ValueError):
+        full = []
+    if len(full) > 1:
+        return full
+    cur = week_days(league, current, sp)  # fallback: stack 7-day weeks after this one
+    start = cur[-1] + 1 + 7 * (w - current - 1)
+    return list(range(start, start + 7))
+
+
+def fantasy_matchups_html(league, w, current):
+    rows = ""
+    for b in league.box_scores(matchup_period=w):
+        h, a = b.home_team, b.away_team
+        if not hasattr(h, "team_name") or not hasattr(a, "team_name"):
+            continue
+        if w == current:
+            hs = rec(getattr(b, "home_wins", 0), getattr(b, "home_losses", 0), getattr(b, "home_ties", 0))
+            as_ = rec(getattr(b, "away_wins", 0), getattr(b, "away_losses", 0), getattr(b, "away_ties", 0))
+        else:
+            hs = as_ = "–"
+        rows += (f'<tr><td class="name">{html.escape(h.team_name)}</td><td>{hs}</td><td>vs</td>'
+                 f'<td>{as_}</td><td class="name">{html.escape(a.team_name)}</td></tr>')
+    return (f'<h3>Fantasy matchups</h3><div class="wrap narrow"><table><tbody>{rows}</tbody></table></div>'
+            if rows else "")
+
+
+def schedule_week(ps, days, sp, fm_html):
+    """Calendar + games-per-team + back-to-backs for one matchup week. Returns (html, date range, game count)."""
+    prev = days[0] - 1  # also loaded so a back-to-back that starts the night before the week is counted
+    games = {d: {} for d in days + [prev]}
     for tid, by_period in ps.items():
-        for d in days:
+        for d in games:
             for g in (by_period or {}).get(str(d), []) or []:
                 games[d][(g["awayProTeamId"], g["homeProTeamId"])] = g["date"]
 
-    # calendar date for each scoring period (anchored on any day that has games)
     dates, anchor = {}, None
     for d in days:
         if games[d]:
-            ms = min(games[d].values())
-            dates[d] = datetime.datetime.fromtimestamp(ms / 1000, tz=ET).date()
+            dates[d] = datetime.datetime.fromtimestamp(min(games[d].values()) / 1000, tz=ET).date()
             anchor = anchor or (d, dates[d])
     for d in days:
         if d not in dates and anchor:
             dates[d] = anchor[1] + datetime.timedelta(days=d - anchor[0])
+    if days[0] in dates:
+        dates[prev] = dates[days[0]] - datetime.timedelta(days=1)
 
     def day_label(d):
         dt = dates.get(d)
         return f"{dt:%a} {dt.month}/{dt.day}" if dt else f"Day {d}"
 
-    # --- calendar ---
     cal = ""
     for d in days:
         items = sorted(games[d].items(), key=lambda kv: kv[1])
@@ -829,12 +863,13 @@ def schedule_section(league, current, sp):
         cls = "day today" if d == sp else "day"
         cal += f'<div class="{cls}"><div class="dh">{day_label(d)} <small>({len(items)})</small></div>{rows}</div>'
 
-    # --- games per NBA team + back-to-backs ---
-    team_days = {}
+    team_days, prev_teams = {}, set()
     for d in days:
         for (a, h) in games[d]:
             team_days.setdefault(a, set()).add(d)
             team_days.setdefault(h, set()).add(d)
+    for (a, h) in games[prev]:
+        prev_teams.update((a, h))
     counts = {t: len(v) for t, v in team_days.items()}
     order = sorted(counts, key=lambda t: (-counts[t], pro_name(t)))
     n = len(order)
@@ -851,6 +886,8 @@ def schedule_section(league, current, sp):
     b2b = {}
     for t, ds in team_days.items():
         pairs = [(d, d + 1) for d in sorted(ds) if d + 1 in ds]
+        if t in prev_teams and days[0] in ds:
+            pairs.insert(0, (prev, days[0]))
         if pairs:
             b2b[t] = pairs
     body = ""
@@ -864,31 +901,55 @@ def schedule_section(league, current, sp):
                f'<th>Nights</th></tr></thead><tbody>{body}</tbody></table></div>') if body else \
         '<div class="sub">No back-to-backs this week.</div>'
 
-    # --- fantasy matchups ---
-    fm = ""
-    try:
-        for b in league.box_scores(matchup_period=current):
-            h, a = b.home_team, b.away_team
-            if not hasattr(h, "team_name") or not hasattr(a, "team_name"):
-                continue
-            hs = rec(getattr(b, "home_wins", 0), getattr(b, "home_losses", 0), getattr(b, "home_ties", 0))
-            as_ = rec(getattr(b, "away_wins", 0), getattr(b, "away_losses", 0), getattr(b, "away_ties", 0))
-            fm += (f'<tr><td class="name">{html.escape(h.team_name)}</td><td>{hs}</td><td>vs</td>'
-                   f'<td>{as_}</td><td class="name">{html.escape(a.team_name)}</td></tr>')
-    except Exception as e:
-        print(f"Schedule: could not load fantasy matchups ({e})")
-    fm_html = (f'<h3>Fantasy matchups</h3><div class="wrap narrow"><table><tbody>{fm}</tbody></table></div>'
-               if fm else "")
-
     total = sum(len(games[d]) for d in days)
-    return (
-        f'<section id="schedule" hidden><h2>Week {current} schedule</h2>'
-        f'<div class="sub">{total} NBA games over {len(days)} days (times are Eastern). '
-        f'Today is outlined.</div>{fm_html}'
-        f'<h3>NBA game calendar</h3><div class="wrap"><div class="cal">{cal}</div></div>'
+    rng = ""
+    if days[0] in dates and days[-1] in dates:
+        a_, b_ = dates[days[0]], dates[days[-1]]
+        rng = f"{a_:%b} {a_.day} - {b_:%b} {b_.day}"
+    content = (
+        f'<div class="sub">{total} NBA games over {len(days)} days (times are Eastern). Today is outlined.</div>'
+        f'{fm_html}<h3>NBA game calendar</h3><div class="wrap"><div class="cal">{cal}</div></div>'
         f'<h3>Games this week</h3><div class="sub">Teams with the most games are green.</div>{games_tbl}'
-        f'<h3>Back-to-backs</h3><div class="sub">Teams playing two nights in a row inside this week '
-        f'(a back-to-back that starts the day before the week is not counted).</div>{b2b_tbl}</section>')
+        f'<h3>Back-to-backs</h3><div class="sub">Teams playing two nights in a row (includes a back-to-back '
+        f'that starts the night before the week begins).</div>{b2b_tbl}')
+    return content, rng, total
+
+
+def schedule_section(league, current, sp):
+    """One tab: pick this week or any upcoming week (dropdown or Prev/Next)."""
+    ps = getattr(league, "pro_schedule", None) or {}
+    mp = getattr(getattr(league, "settings", None), "matchup_periods", None) or {}
+    try:
+        weeks = sorted(int(k) for k in mp if int(k) >= current)
+    except (TypeError, ValueError):
+        weeks = []
+    if not weeks:
+        weeks = list(range(current, current + 6))
+    weeks = weeks[:MAX_SCHED_WEEKS]
+
+    panes, opts, fm_ok = "", "", True
+    for w in weeks:
+        days = days_for_week(league, w, current, sp)
+        fm_html = ""
+        if fm_ok:
+            try:
+                fm_html = fantasy_matchups_html(league, w, current)
+            except Exception as e:
+                print(f"Schedule: fantasy matchups unavailable from week {w} on ({e})")
+                fm_ok = False
+        content, rng, total = schedule_week(ps, days, sp, fm_html)
+        if total == 0 and w != current:
+            continue  # past the end of the NBA season
+        first = not panes
+        tag = " (this week)" if w == current else ""
+        opts += f'<option value="{w}">Week {w}{(" · " + rng) if rng else ""}{tag}</option>'
+        panes += (f'<div class="swk" data-w="{w}"{"" if first else " hidden"}>'
+                  f'<h3 style="margin-top:12px">Week {w}{(" · " + rng) if rng else ""}{tag}</h3>{content}</div>')
+    return (
+        '<section id="schedule" hidden><h2>Schedule</h2>'
+        '<div class="schbar"><button id="schprev">&larr; Previous</button>'
+        f'<select id="schsel">{opts}</select><button id="schnext">Next &rarr;</button></div>'
+        f'{panes}</section>')
 
 
 def overview_block(label, rows):
@@ -1054,6 +1115,13 @@ const cc=document.getElementById('cmpclr');
 if(cc)cc.addEventListener('click',()=>{document.querySelectorAll('.cmpin').forEach(i=>i.value='');cmpRender();});
 const apo=document.getElementById('apown');
 if(apo)apo.addEventListener('change',()=>{document.getElementById('allp').dataset.own=apo.value;});
+const ssel=document.getElementById('schsel');
+if(ssel){
+ const schShow=()=>document.querySelectorAll('.swk').forEach(p=>p.hidden=p.dataset.w!==ssel.value);
+ ssel.addEventListener('change',schShow);
+ document.getElementById('schprev').addEventListener('click',()=>{if(ssel.selectedIndex>0){ssel.selectedIndex--;schShow();}});
+ document.getElementById('schnext').addEventListener('click',()=>{if(ssel.selectedIndex<ssel.options.length-1){ssel.selectedIndex++;schShow();}});
+}
 """
 
 def main():
@@ -1266,6 +1334,7 @@ h1{{margin:0 0 2px;line-height:1.1}}
 .snav button{{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:14px;padding:4px 12px;cursor:pointer}}
 .snav button.on{{background:var(--on);color:var(--onfg)}}
 td.l,th.l{{text-align:left}}
+.schbar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}} .schbar select,.schbar button{{padding:6px 10px}} .schbar select{{flex:1;min-width:200px;max-width:340px}}
 #allp[data-own=ro] tr.fa{{display:none}} #allp[data-own=fa] tr.ro{{display:none}}
 .cmpbar{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}} .cmpbar input{{padding:6px;min-width:200px;flex:1}}
 .cmpbar select,.cmpbar button{{padding:6px 10px}}
