@@ -15,6 +15,10 @@ try:
     from espn_api.basketball.constant import PRO_TEAM_MAP
 except Exception:  # fall back to raw ids
     PRO_TEAM_MAP = {}
+try:
+    from espn_api.basketball.constant import STATS_MAP, STAT_ID_MAP
+except Exception:
+    STATS_MAP, STAT_ID_MAP = {}, {"00": "total", "10": "projected", "01": "last_7", "02": "last_15", "03": "last_30"}
 ET = ZoneInfo("America/New_York")
 PRO_ID = {v: k for k, v in PRO_TEAM_MAP.items()}
 
@@ -263,6 +267,8 @@ def did_play(d):
 
 def name_html(r):
     n = html.escape(r["name"])
+    if r.get("fa"):
+        n = n.replace("(FA)", '<span class="fatag">FA</span>')
     if r.get("pid") in PD:
         return f'<span class="pn" data-pid="{r["pid"]}">{n}</span>'
     return n
@@ -344,20 +350,92 @@ def top5_cards(rows):
     return out
 
 
-def player_section(sid, title, sub, rows):
-    if not rows:
+def fa_day_stats(league, n_days):
+    """{playerId: {scoring day: stat dict}} for the most-owned free agents (ESPN player cards,
+    which list each of the last n_days scoring days as its own split)."""
+    out = {}
+    ids = [pl.playerId for pl in get_free_agents(league)]
+    skip = set(STAT_ID_MAP)  # season / last-N / projected splits; single days are the rest
+    for i in range(0, len(ids), 100):
+        try:
+            data = league.espn_request.get_player_card(ids[i:i + 100], n_days)
+        except Exception as e:
+            print(f"Free agent daily stats: request failed ({e})")
+            continue
+        for entry in data.get("players", []) or []:
+            pl = (entry.get("playerPoolEntry") or {}).get("player") or entry.get("player") or {}
+            pid = pl.get("id") or entry.get("id")
+            for split in pl.get("stats", []) or []:
+                if split.get("seasonId") != YEAR or split.get("statSourceId", 0) != 0:
+                    continue
+                if str(split.get("id", ""))[:2] in skip:
+                    continue
+                day, st = split.get("scoringPeriodId"), split.get("stats")
+                if day and st:
+                    out.setdefault(pid, {})[int(day)] = {
+                        STATS_MAP.get(k, k): v for k, v in st.items() if STATS_MAP.get(k) != ""}
+    days_seen = sorted({d for v in out.values() for d in v})
+    print(f"Free agent daily stats: {len(out)} players, days {days_seen[:1]}..{days_seen[-1:]}")
+    return out
+
+
+def sum_days(ds):
+    tot = {}
+    for d in ds:
+        for k, v in d.items():
+            if k in ("FG%", "FT%", "GP") or not isinstance(v, (int, float)):
+                continue
+            tot[k] = tot.get(k, 0) + v
+    for pc, m, a in (("FG%", "FGM", "FGA"), ("FT%", "FTM", "FTA")):
+        if tot.get(a):
+            tot[pc] = tot.get(m, 0) / tot[a]
+    return tot
+
+
+def fa_rows(league, scope, fa_days, wanted=()):
+    """Free-agent rows for a tab: scope 'day' (one day in wanted), 'week' (days in wanted) or 'season'."""
+    rows = []
+    for pl in get_free_agents(league):
+        if scope == "season":
+            d = ((getattr(pl, "stats", None) or {}).get(f"{YEAR}_total") or {}).get("total") or {}
+            r = make_player(pl.name, "FA", d, "season", pid=pl.playerId)
+        else:
+            per = fa_days.get(pl.playerId) or {}
+            ds = [per[x] for x in wanted if x in per and did_play(per[x])]
+            if not ds:
+                continue
+            if scope == "day":
+                r = make_player(pl.name, "FA", ds[0], "day", pid=pl.playerId)
+            else:
+                r = make_player(pl.name, "FA", sum_days(ds), "week", pid=pl.playerId, gp=len(ds))
+        if r:
+            r["fa"] = True
+            rows.append(r)
+    return rows
+
+
+def player_section(sid, title, sub, rows, rows_all=None):
+    if not rows and not rows_all:
         return ""
-    ranked = [dict(r) for r in rows]
-    rank_rows(ranked)
-    return (
-        f'<div class="pane" id="{sid}" data-top="pstats" hidden><h2>{title}</h2><div class="sub">{sub}</div>'
-        f'<h3>Top 5 in each category</h3><div class="pgrid">{top5_cards(rows)}</div>'
-        f'<h3>Top 5 players overall</h3>'
-        f'<div class="sub">All {len(rows)} players who played are ranked 1-{len(rows)} in each '
-        f'category (same as the teams); ranks add up to points, lowest wins. '
-        f'FG%/FT% need a minimum number of attempts ({PER_GAME_MIN[0]} FGA and {PER_GAME_MIN[1]} FTA for each game played): players below it are marked * and ranked under everyone who '
-        f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage. Click a player\'s name for full stats and this week\'s games.</div>'
-        f'{grid_table(ranked[:5], name_head="Player", n_total=len(rows))}</div>')
+
+    def body(rs):
+        if not rs:
+            return '<div class="sub">No players.</div>'
+        ranked = [dict(r) for r in rs]
+        rank_rows(ranked)
+        return (
+            f'<h3>Top 5 in each category</h3><div class="pgrid">{top5_cards(rs)}</div>'
+            f'<h3>Top 5 players overall</h3>'
+            f'<div class="sub">All {len(rs)} players who played are ranked 1-{len(rs)} in each '
+            f'category (same as the teams); ranks add up to points, lowest wins. '
+            f'FG%/FT% need a minimum number of attempts ({PER_GAME_MIN[0]} FGA and {PER_GAME_MIN[1]} FTA for each game played): players below it are marked * and ranked under everyone who '
+            f'qualified (by percentage among themselves). Makes/attempts are shown under each percentage. Click a player\'s name for full stats and this week\'s games.</div>'
+            f'{grid_table(ranked[:5], name_head="Player", n_total=len(rs))}')
+
+    inner = (body(rows) if rows_all is None else
+             f'<div class="pl-ro">{body(rows)}</div><div class="pl-all">{body(rows_all)}</div>')
+    return (f'<div class="pane" id="{sid}" data-top="pstats" hidden><h2>{title}</h2>'
+            f'<div class="sub">{sub}</div>{inner}</div>')
 
 
 def week_log(league, current, sp, days):
@@ -1115,6 +1193,8 @@ const cc=document.getElementById('cmpclr');
 if(cc)cc.addEventListener('click',()=>{document.querySelectorAll('.cmpin').forEach(i=>i.value='');cmpRender();});
 const apo=document.getElementById('apown');
 if(apo)apo.addEventListener('change',()=>{document.getElementById('allp').dataset.own=apo.value;});
+const psel=document.getElementById('poolsel');
+if(psel)psel.addEventListener('change',()=>{document.getElementById('pstats').dataset.pool=psel.value;});
 const ssel=document.getElementById('schsel');
 if(ssel){
  const schShow=()=>document.querySelectorAll('.swk').forEach(p=>p.hidden=p.dataset.w!==ssel.value);
@@ -1182,6 +1262,7 @@ def main():
     # ---- player leaders: today, yesterday, this week, season ----
     sp = int(getattr(league, "scoringPeriodId", 0) or 0)
     gp_map = {}
+    days = []
     PD.clear()
     try:
         days = week_days(league, current, sp)
@@ -1196,7 +1277,15 @@ def main():
         print(f"Player pop-ups built for {len(PD)} players")
     except Exception as e:
         print(f"Player pop-ups: could not build ({e})")
-    ptabs = []  # (sid, button label, title, subtitle, rows)
+    fa_days = {}
+    try:
+        if get_free_agents(league):
+            n_days = max(len([d for d in days if d <= sp]), 2) + 2
+            fa_days = fa_day_stats(league, n_days)
+    except Exception as e:
+        print(f"Free agent daily stats: could not build ({e})")
+    week_so_far = [d for d in days if d <= sp]
+    ptabs = []  # (sid, button label, title, subtitle, rostered rows, all-players rows)
     for sid, label, d in (("ptoday", "Players: Today", sp), ("pyesterday", "Yesterday", sp - 1)):
         if d < 1:
             continue
@@ -1207,37 +1296,49 @@ def main():
             continue
         suffix = " (so far)" if sid == "ptoday" else ""
         ptabs.append((sid, label, f"Player leaders: {label.replace('Players: ', '')}{suffix}",
-                      "Stats from this one day only.", rows))
+                      "Stats from this one day only.", rows, rows + fa_rows(league, "day", fa_days, [d])))
     try:
         rows = players_from_boxes(league.box_scores(matchup_period=current), "week", gp_map)
         ptabs.append(("pweek", "Week", f"Player leaders: Week {current} (so far)",
-                      "Stats for this matchup week.", rows))
+                      "Stats for this matchup week.", rows, rows + fa_rows(league, "week", fa_days, week_so_far)))
     except Exception as e:
         print(f"Players week: could not load ({e})")
     try:
         ptabs.append(("pseason", "Season", "Player leaders: Season",
-                      "Full-season totals for players on a roster in this league.",
-                      players_from_rosters(league)))
+                      "Full-season totals.",
+                      players_from_rosters(league), None))
+        ptabs[-1] = ptabs[-1][:5] + (ptabs[-1][4] + fa_rows(league, "season", fa_days),)
     except Exception as e:
         print(f"Players season: could not load ({e})")
 
     player_buttons, player_sections = "", ""
-    for sid, label, title, sub, rows in ptabs:
-        sec = player_section(sid, title, sub, rows)
+    has_fa = any(r.get("fa") for t in ptabs for r in t[5])
+    for sid, label, title, sub, rows, rows_all in ptabs:
+        sec = player_section(sid, title, sub, rows, rows_all if has_fa else None)
         if sec:
             player_buttons += f'<button data-t="{sid}">{label.replace("Players: ", "")}</button>'
             player_sections += sec
     by_id = {t[0]: t[4] for t in ptabs}
-    blocks = "".join(overview_block(lbl, by_id.get(sid) or [])
-                     for sid, lbl in (("ptoday", "Today (so far)"), ("pweek", "This week"), ("pseason", "Season")))
+    by_all = {t[0]: t[5] for t in ptabs}
+    ov = (("ptoday", "Today (so far)"), ("pweek", "This week"), ("pseason", "Season"))
+    blocks = "".join(overview_block(lbl, by_id.get(sid) or []) for sid, lbl in ov)
+    blocks_all = "".join(overview_block(lbl, by_all.get(sid) or []) for sid, lbl in ov)
+    grid_style = 'style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))"'
+    ov_html = (f'<div class="pl-ro"><div class="pgrid" {grid_style}>{blocks}</div></div>'
+               f'<div class="pl-all"><div class="pgrid" {grid_style}>{blocks_all}</div></div>' if has_fa else
+               f'<div class="pgrid" {grid_style}>{blocks}</div>')
+    pool_bar = ('<div class="schbar"><label>Show: <select id="poolsel"><option value="ro">Rostered players</option>'
+                '<option value="all">All players (including free agents)</option></select></label>'
+                '<span class="sub" style="margin:0">Free agents are tagged <span class="fatag">FA</span></span></div>'
+                if has_fa else "")
     pstats_section, pstats_button = "", ""
     if player_sections:
         pstats_section = (
-            f'<section id="pstats" hidden><div class="snav" data-top="pstats">'
+            f'<section id="pstats" hidden data-pool="ro">{pool_bar}<div class="snav" data-top="pstats">'
             f'<button data-t="povr">Overview</button>{player_buttons}</div>'
             f'<div class="pane" id="povr" data-top="pstats" hidden><h2>Player stats at a glance</h2>'
             f'<div class="sub">Top of today, this week and the season. Open a tab above for the full top 5 in every category.</div>'
-            f'<div class="pgrid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">{blocks}</div></div>'
+            f'{ov_html}</div>'
             f'{player_sections}</section>')
         pstats_button = '<button data-t="pstats">Player stats</button>'
     allp_section, allp_button = "", ""
@@ -1334,6 +1435,8 @@ h1{{margin:0 0 2px;line-height:1.1}}
 .snav button{{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:14px;padding:4px 12px;cursor:pointer}}
 .snav button.on{{background:var(--on);color:var(--onfg)}}
 td.l,th.l{{text-align:left}}
+#pstats .pl-all{{display:none}} #pstats[data-pool=all] .pl-ro{{display:none}} #pstats[data-pool=all] .pl-all{{display:block}}
+.fatag{{font-size:10px;font-weight:700;padding:0 5px;border-radius:4px;background:hsl(210 70% 50% / .35);margin-left:2px}}
 .schbar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}} .schbar select,.schbar button{{padding:6px 10px}} .schbar select{{flex:1;min-width:200px;max-width:340px}}
 #allp[data-own=ro] tr.fa{{display:none}} #allp[data-own=fa] tr.ro{{display:none}}
 .cmpbar{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}} .cmpbar input{{padding:6px;min-width:200px;flex:1}}
