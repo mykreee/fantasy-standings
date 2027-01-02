@@ -194,6 +194,12 @@ def live_week_totals(league, p, sp, rows):
     return True
 
 
+def place_cell(p):
+    """Rank cell; the top three get a gold/silver/bronze chip."""
+    chip = f'<span class="medal m{p}">{p}</span>' if p in (1, 2, 3) else f"{p}"
+    return f'<td data-v="{-p}">{chip}</td>'
+
+
 def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team", n_total=None):
     """Category-rank grid. rows must already be ranked/sorted.
     n_total = size of the full ranked pool when only the top rows are shown, so colors
@@ -210,7 +216,7 @@ def grid_table(rows, extra_head="", extra_cells=lambda r: "", name_head="Team", 
             att_html = f'<br><small class="att">{num(att[0])}/{num(att[1])}</small>' if att else ""
             cells += (f'<td style="{grad(rk, n)}" data-v="{-rk}">{fmt(c, r["vals"][c])}{star}'
                       f'<sup>{num(rk)}</sup>{att_html}</td>')
-        body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
+        body += (f'<tr>{place_cell(r["place"])}'
                  f'<td class="name">{name_html(r)}</td>{extra_cells(r)}{cells}'
                  f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td></tr>')
     return (f'<div class="wrap"><table class="sortable"><thead><tr><th>#</th><th>{name_head}</th>'
@@ -228,7 +234,7 @@ def rank_table(rows):
         cells = "".join(
             f'<td class="rk" style="{grad(r["ranks"][c], n)}" data-v="{-r["ranks"][c]}">'
             f'{num(r["ranks"][c])}</td>' for c, _ in CATS)
-        body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
+        body += (f'<tr>{place_cell(r["place"])}'
                  f'<td class="name">{html.escape(r["name"])}</td>{cells}'
                  f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td>'
                  f'<td class="name">{weak} ({num(worst)})</td></tr>')
@@ -1234,7 +1240,7 @@ def main():
                 c[0] += r["pts"]; c[1] += 1; c[2] += r["w"]; c[3] += r["l"]; c[4] += r["t"]
         body = ""
         for r in rows:
-            body += (f'<tr><td data-v="{-r["place"]}">{r["place"]}</td>'
+            body += (f'<tr>{place_cell(r["place"])}'
                      f'<td class="name">{html.escape(r["name"])}</td>'
                      f'<td data-v="{-r["pts"]}"><b>{num(r["pts"])}</b></td>'
                      f'<td data-v="{r["w"] - r["l"]}">{rec(r["w"], r["l"], r["t"])}</td></tr>')
@@ -1388,7 +1394,7 @@ def main():
     lb_body = ""
     for name, (pts, wk, cw, cl, ct) in lb:
         place = 1 + sum(1 for _, v in lb if v[0] < pts)
-        lb_body += (f'<tr><td data-v="{-place}">{place}</td><td class="name">{html.escape(name)}</td>'
+        lb_body += (f'<tr>{place_cell(place)}<td class="name">{html.escape(name)}</td>'
                     f'<td data-v="{-pts}"><b>{num(pts)}</b></td><td data-v="{wk}">{wk}</td>'
                     f'<td data-v="{cw - cl}">{rec(cw, cl, ct)}</td></tr>')
     lb_html = (f'<div class="wrap narrow"><table class="sortable"><thead><tr><th>#</th><th>Team</th>'
@@ -1422,66 +1428,156 @@ def main():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{APP_NAME}</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{favicon}">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;700;800&family=Public+Sans:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root{{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#ddd;--card:#f5f5f5;--on:#1a1a1a;--onfg:#fff}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#16181c;--fg:#eee;--mut:#999;--line:#333;--card:#22252b;--on:#eee;--onfg:#16181c}}}}
-body{{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:auto;padding:16px;max-width:1100px}}
-h1{{margin:0 0 2px;line-height:1.1}}
-.brand{{display:flex;align-items:center;gap:12px;margin-bottom:4px}} .logo svg{{width:56px;height:56px;display:block}} h2{{margin:8px 0}} h3{{margin:24px 0 8px}} .sub{{color:var(--mut);margin:4px 0 12px;font-size:14px}}
-.nav{{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}}
-.nav button{{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:6px 10px;cursor:pointer}}
-.nav button.on{{background:var(--on);color:var(--onfg)}}
-.snav{{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 14px}}
-.snav button{{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:14px;padding:4px 12px;cursor:pointer}}
-.snav button.on{{background:var(--on);color:var(--onfg)}}
-td.l,th.l{{text-align:left}}
-#pstats .pl-all{{display:none}} #pstats[data-pool=all] .pl-ro{{display:none}} #pstats[data-pool=all] .pl-all{{display:block}}
-.fatag{{font-size:10px;font-weight:700;padding:0 5px;border-radius:4px;background:hsl(210 70% 50% / .35);margin-left:2px}}
-.schbar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}} .schbar select,.schbar button{{padding:6px 10px}} .schbar select{{flex:1;min-width:200px;max-width:340px}}
-#allp[data-own=ro] tr.fa{{display:none}} #allp[data-own=fa] tr.ro{{display:none}}
-.cmpbar{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}} .cmpbar input{{padding:6px;min-width:200px;flex:1}}
-.cmpbar select,.cmpbar button{{padding:6px 10px}}
-table.cmp td,table.cmp th{{text-align:center}} table.cmp td.l,table.cmp th.l{{text-align:left}}
-table.cmp td.best{{background:hsl(120 55% 45% / .4);font-weight:700}} table.cmp tr.led td{{border-top:2px solid var(--line)}} .pcard table td{{padding:3px 6px;font-size:13px}}
-.leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:8px}}
-.card{{background:var(--card);border-radius:8px;padding:8px;display:flex;flex-direction:column}}
-.card span{{color:var(--mut);font-size:12px}} .card small{{color:var(--mut)}}
-.wrap{{overflow-x:auto}} .narrow{{max-width:520px}}
-table{{border-collapse:collapse;width:100%;font-size:14px}}
-th,td{{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}}
-th{{cursor:pointer;position:sticky;top:0;background:var(--bg)}}
+:root{{--floor:#ECEEF2;--surface:#fff;--surface2:#F5F6F9;--hover:#F1F3F8;--fg:#1B1D2A;--mut:#5B6275;--line:#DADEE7;
+--ink:#161826;--orange:#F28C28;--ora-ink:#B94E00;--blue:#2F5BEA;--blue-soft:#E3EAFE;--red:#C62828;
+--on:#1B1D2A;--onfg:#fff;--shadow:0 1px 2px rgba(22,24,38,.06),0 6px 18px rgba(22,24,38,.06);
+--display:'Big Shoulders Display','Arial Narrow','Roboto Condensed',Impact,sans-serif;
+--body:'Public Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}}
+@media(prefers-color-scheme:dark){{:root{{--floor:#0E1016;--surface:#171A23;--surface2:#1D212C;--hover:#1F2431;--fg:#E9ECF3;--mut:#98A0B3;--line:#2A2F3C;
+--ora-ink:#F5A04A;--blue:#8DA8FF;--blue-soft:#232C4D;--red:#FF7A7A;--on:#F28C28;--onfg:#101218;--shadow:0 1px 2px rgba(0,0,0,.4)}}}}
+*{{box-sizing:border-box}}
+html{{scroll-padding-top:64px}}
+body{{margin:0;background:var(--floor);color:var(--fg);font:15px/1.5 var(--body);-webkit-font-smoothing:antialiased}}
+.page{{max-width:1180px;margin:0 auto;padding:20px 16px 56px}}
+h1,h2,h3,h4{{font-family:var(--display);margin:0;line-height:1.1}}
+h2{{font-size:32px;font-weight:800;margin:6px 0 10px}}
+h3{{font-size:22px;font-weight:700;margin:30px 0 8px}}
+h4{{font-size:18px;font-weight:700}}
+.sub{{color:var(--mut);margin:4px 0 12px;font-size:14px;max-width:78ch}}
+a{{color:var(--blue)}}
+/* hero */
+.hero{{position:relative;overflow:hidden;background:var(--ink);color:#fff;border-bottom:4px solid var(--orange)}}
+.hero .court{{position:absolute;right:0;top:0;height:100%;width:min(640px,70%);pointer-events:none}}
+.hero-in{{position:relative;max-width:1180px;margin:0 auto;padding:22px 16px;display:flex;align-items:center;gap:18px}}
+.logo svg{{width:84px;height:84px;display:block;filter:drop-shadow(0 4px 10px rgba(0,0,0,.35))}}
+.hero h1{{font-size:60px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;line-height:.95}}
+.hero .tag{{color:#B9BED0;font-size:14px;margin-top:6px}}
+/* navigation */
+.navbar{{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--line);box-shadow:var(--shadow)}}
+.nav{{max-width:1180px;margin:0 auto;padding:0 8px;display:flex;gap:2px;overflow-x:auto;scrollbar-width:none}}
+.nav::-webkit-scrollbar{{display:none}}
+.nav button{{flex:none;background:none;border:0;border-bottom:4px solid transparent;color:var(--mut);padding:13px 14px 9px;font:700 19px/1 var(--display);letter-spacing:.3px;cursor:pointer;transition:color .15s,border-color .15s}}
+.nav button:hover{{color:var(--fg)}}
+.nav button.on{{color:var(--fg);border-bottom-color:var(--orange)}}
+.snav{{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 16px}}
+.snav button{{border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:8px;padding:7px 14px;font:600 14px var(--body);cursor:pointer}}
+.snav button:hover{{border-color:var(--mut)}}
+.snav button.on{{background:var(--on);color:var(--onfg);border-color:var(--on)}}
+/* controls */
+button,input,select{{font:inherit}}
+input,select{{border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:8px;padding:8px 10px;min-height:38px}}
+.schbar button,.cmpbar button{{border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:8px;padding:8px 14px;min-height:38px;font-weight:600;cursor:pointer}}
+.schbar button:hover,.cmpbar button:hover{{border-color:var(--mut)}}
+:focus-visible{{outline:3px solid var(--blue);outline-offset:2px}}
+.schbar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 14px}}
+.schbar select{{flex:1;min-width:200px;max-width:360px}}
+.cmpbar{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}}
+.cmpbar input{{min-width:200px;flex:1}}
+/* tables */
+.wrap{{overflow-x:auto}}
+.wrap:has(>table){{background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}}
+.narrow{{max-width:560px}}
+.apt{{max-height:75vh;overflow:auto}}
+table{{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;font-variant-numeric:tabular-nums}}
+th{{background:var(--surface);color:var(--mut);font-weight:600;font-size:12.5px;cursor:pointer;position:sticky;top:0;z-index:1;border-bottom:2px solid var(--fg);padding:10px;text-align:right;white-space:nowrap}}
+th:hover{{color:var(--fg)}}
+td{{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}}
+tbody tr:last-child td{{border-bottom:0}}
+tbody tr:hover td{{background:var(--hover)}}
 td.name,th:nth-child(2){{text-align:left}}
-td.rk{{text-align:center;font-weight:600}}
-.pgrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px}}
-.pcard{{background:var(--card);border-radius:8px;padding:8px}} .ph{{font-weight:700;margin-bottom:4px}}
-.pcard ol{{margin:0;padding-left:20px;font-size:13px}} .pcard li{{padding:2px 0}}
-.pcard li span{{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}}
-.pcard li b{{float:right}}
-.cal{{display:grid;grid-template-columns:repeat(7,minmax(110px,1fr));gap:6px;min-width:780px}}
-.day{{background:var(--card);border-radius:8px;padding:6px;font-size:12px}}
-.day.today{{outline:2px solid #3b82f6}} .dh{{font-weight:700;margin-bottom:4px}}
-.dh small{{color:var(--mut);font-weight:400}} .g{{padding:1px 0;white-space:nowrap}}
+td.l,th.l{{text-align:left}}
+td:first-child:not(.l):not(.name){{color:var(--mut);font-family:var(--display);font-size:17px;font-weight:700}}
+td.rk{{text-align:center;font-weight:700}}
 sup{{color:var(--mut);margin-left:2px;font-size:10px}}
-.inj td,.inj th{{text-align:left}} .inj tr.pl{{cursor:pointer}}
-.plink{{text-decoration:underline dotted;text-underline-offset:3px}}
-.inj tr.det td{{white-space:normal;background:var(--card)}}
-.panel{{display:grid;gap:4px;padding:6px 2px;font-size:13px}} .panel h4{{margin:8px 0 2px}}
-.nw{{padding:4px 0;border-top:1px solid var(--line)}} .warn{{color:#dc2626}}
-#injuries.nofa tr.fa{{display:none}} .hint{{font-style:italic;color:var(--mut)}} .att{{color:var(--mut);font-size:10px}}
-#pm{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:24px 8px;overflow:auto}}
+.medal{{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;font:800 16px var(--display);color:#1B1D2A}}
+.medal.m1{{background:#F2C14E}}.medal.m2{{background:#C9CED8}}.medal.m3{{background:#D9915B}}
+/* leader + player cards */
+.leaders{{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin-bottom:8px}}
+.card{{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--orange);border-radius:8px;padding:9px 11px;display:flex;flex-direction:column;box-shadow:var(--shadow)}}
+.card span{{color:var(--mut);font:700 18px var(--display)}}
+.card b{{font-size:14px;line-height:1.25}}
+.card small{{color:var(--mut);font-variant-numeric:tabular-nums}}
+.pgrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}}
+.pcard{{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow)}}
+.ph{{font:800 24px var(--display);margin-bottom:6px;padding-bottom:6px;border-bottom:3px solid var(--orange)}}
+.pcard ol{{margin:0;padding-left:22px;font-size:14px}}
+.pcard li{{padding:3px 0}}
+.pcard li::marker{{color:var(--ora-ink);font-weight:700}}
+.pcard li span{{display:inline-block;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}}
+.pcard li b{{float:right;font-variant-numeric:tabular-nums}}
+.pcard table td{{padding:4px 6px;font-size:13px}}
+.pcard .sub{{margin:10px 0 4px;font-size:12.5px}}
+/* schedule calendar */
+.cal{{display:grid;grid-template-columns:repeat(7,minmax(118px,1fr));gap:8px;min-width:830px;padding:2px}}
+.day{{background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:12.5px}}
+.dh{{background:var(--ink);color:#fff;font:700 17px var(--display);padding:6px 9px;margin:0}}
+.dh small{{color:#B9BED0;font:400 12px var(--body)}}
+.day.today .dh{{background:var(--orange);color:#1B1D2A}}
+.day.today .dh small{{color:#3a2a10}}
+.g{{padding:4px 9px;white-space:nowrap;border-top:1px solid var(--line)}}
+.g:first-of-type{{border-top:0}}
+/* injuries */
+.inj td,.inj th{{text-align:left}}
+.inj tr.pl{{cursor:pointer}}
+.plink{{text-decoration:underline dotted;text-underline-offset:3px;font-weight:600}}
+.inj tr.det td{{white-space:normal;background:var(--surface2)}}
+.panel{{display:grid;gap:4px;padding:8px 4px;font-size:13px}}
+.panel h4{{margin:10px 0 2px;font-size:17px}}
+.nw{{padding:6px 0;border-top:1px solid var(--line)}}
+.warn{{color:var(--red)}}
+.hint{{font-style:italic;color:var(--mut)}}
+.att{{color:var(--mut);font-size:10px}}
+.fatag{{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--blue-soft);color:var(--blue);margin-left:3px}}
+/* toggles driven by JS */
+#pstats .pl-all{{display:none}}
+#pstats[data-pool=all] .pl-ro{{display:none}}
+#pstats[data-pool=all] .pl-all{{display:block}}
+#allp[data-own=ro] tr.fa{{display:none}}
+#allp[data-own=fa] tr.ro{{display:none}}
+#injuries.nofa tr.fa{{display:none}}
+/* compare */
+table.cmp td,table.cmp th{{text-align:center}}
+table.cmp td.l,table.cmp th.l{{text-align:left}}
+table.cmp td.best{{background:hsl(120 55% 45% / .38);font-weight:700}}
+table.cmp tr.led td{{border-top:2px solid var(--fg);font-size:15px}}
+/* player pop-up */
+#pm{{position:fixed;inset:0;background:rgba(10,12,20,.6);z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:24px 10px;overflow:auto}}
 #pm[hidden]{{display:none}}
-.pmbox{{background:var(--bg);color:var(--fg);border-radius:10px;padding:16px;max-width:900px;width:100%;position:relative}}
-.pmx{{position:absolute;top:6px;right:12px;border:0;background:none;color:var(--fg);font-size:26px;cursor:pointer}}
+.pmbox{{background:var(--surface);color:var(--fg);border-radius:14px;padding:20px;max-width:920px;width:100%;position:relative;border-top:6px solid var(--orange);box-shadow:0 20px 60px rgba(0,0,0,.4);animation:pop .16s ease-out}}
+.pmx{{position:absolute;top:6px;right:12px;border:0;background:none;color:var(--mut);font-size:30px;line-height:1;cursor:pointer}}
+.pmx:hover{{color:var(--fg)}}
 .pn{{cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}}
-.pd h4{{margin:14px 0 6px}} .pd table td,.pd table th{{text-align:right}} .pd td.l,.pd th.l{{text-align:left}}
-.pd tr.played{{background:hsl(120 50% 45% / .25)}} .pd tr.upc{{background:hsl(210 70% 50% / .25)}}
-.pd tr.dnp{{background:hsl(0 60% 50% / .2)}} .pd tr.off{{color:var(--mut)}}
+.pn:hover{{color:var(--blue)}}
+.pd h3{{font-size:34px;margin:0 0 2px}}
+.pd h4{{margin:16px 0 6px}}
+.pd table td,.pd table th{{text-align:right}}
+.pd td.l,.pd th.l{{text-align:left}}
+.pd tr.played td{{background:hsl(120 50% 45% / .22)}}
+.pd tr.upc td{{background:hsl(215 80% 55% / .20)}}
+.pd tr.dnp td{{background:hsl(0 60% 50% / .18)}}
+.pd tr.off{{color:var(--mut)}}
+@keyframes pop{{from{{opacity:0;transform:translateY(8px)}}to{{opacity:1;transform:none}}}}
+@media(max-width:640px){{
+ .hero-in{{padding:16px 12px;gap:12px}}.logo svg{{width:60px;height:60px}}.hero h1{{font-size:40px}}
+ .hero .court{{opacity:.6}}.page{{padding:14px 10px 48px}}h2{{font-size:27px}}
+ .nav button{{font-size:17px;padding:12px 11px 8px}}th,td{{padding:7px 8px}}.pmbox{{padding:14px}}
+}}
+@media(prefers-reduced-motion:reduce){{*{{animation:none!important;transition:none!important}}}}
 </style></head><body>
-<div class="brand"><span class="logo">{LOGO_SVG}</span><div><h1>{APP_NAME}</h1>
-<div class="sub" style="margin:0">8-category league &middot; Updated {stamp}</div></div></div>
-<div class="nav">{buttons}</div>
+<header class="hero">
+<svg class="court" viewBox="0 0 600 220" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" fill="none" stroke="#F28C28" stroke-opacity=".30" stroke-width="2.5">
+<rect x="430" y="62" width="160" height="96"/><circle cx="430" cy="110" r="46"/><circle cx="574" cy="110" r="8"/><path d="M588 96V124"/>
+<path d="M600 18H540A120 120 0 0 0 540 202H600"/><path d="M430 62V158" stroke-dasharray="6 7"/></svg>
+<div class="hero-in"><span class="logo">{LOGO_SVG}</span><div><h1>{APP_NAME}</h1>
+<div class="tag">8-category league &middot; Updated {stamp}</div></div></div></header>
+<div class="navbar"><div class="nav">{buttons}</div></div>
+<main class="page">
 {overall}
 {sections}
+</main>
 <div id="pm" hidden><div class="pmbox"><button class="pmx" aria-label="Close">&times;</button><div id="pmb"></div></div></div>
 <script>
 const PD={pd_json};
